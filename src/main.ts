@@ -772,6 +772,7 @@ function toggleDual(): void {
   dual = !dual;
   document.body.classList.toggle("dual", dual);
   if (!dual) setActive(0);
+  if (dual && preview) togglePreview(); // the two layouts take turns
   saveState();
   void reloadAll();
 }
@@ -930,6 +931,7 @@ async function renderPreview(): Promise<void> {
 function togglePreview(): void {
   preview = !preview;
   document.body.classList.toggle("preview", preview);
+  if (preview && dual) toggleDual(); // the two layouts take turns
   previewKey = "";
   if (!preview) previewEl.innerHTML = ""; // also stops any playing media
   saveState();
@@ -1511,7 +1513,7 @@ async function init(): Promise<void> {
   dual = saved.dual === true;
   showHidden = saved.showHidden === true;
   document.body.classList.toggle("dual", dual);
-  preview = saved.preview === true;
+  preview = saved.preview === true && !dual;
   document.body.classList.toggle("preview", preview);
 
   if (saved.sizes && typeof saved.sizes === "object") {
