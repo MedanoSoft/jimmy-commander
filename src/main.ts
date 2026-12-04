@@ -407,7 +407,7 @@ async function navigate(pane: Pane, rawPath: string, push = true, select?: strin
   if (pane.index === active) {
     filterInput.value = "";
     renderCrumbs();
-    renderTree();
+    void revealInTree(path);
   }
   saveState();
   return true;
@@ -468,7 +468,7 @@ function setActive(index: number): void {
   filterInput.value = panes[active].filter;
   panes.forEach(paint);
   renderCrumbs();
-  renderTree();
+  void revealInTree(panes[active].path);
 }
 
 async function reloadAll(select?: string[]): Promise<void> {
@@ -589,6 +589,32 @@ async function refreshTree(paths?: string[]): Promise<void> {
   renderTree();
 }
 
+let treeHint: TreeNode | null = null;
+let revealToken = 0;
+
+/** Expands the tree down to `path` (and `path` itself) so the tree follows the file list. */
+async function revealInTree(path: string): Promise<void> {
+  const token = ++revealToken;
+  const hint = treeHint?.path === path ? treeHint : null;
+  treeHint = null;
+  const isWithin = (dir: string) => dir === "/" || path === dir || path.startsWith(`${dir}/`);
+  // Start from the clicked node, or from the most specific root that contains the path
+  // (Documents rather than Home rather than This Mac).
+  let node =
+    hint ??
+    treeRoots.filter((root) => isWithin(root.path)).sort((a, b) => b.path.length - a.path.length)[0];
+  while (node) {
+    if (!node.children) await loadChildren(node);
+    if (token !== revealToken) return; // a newer navigation took over
+    node.expanded = node.hasChildren;
+    if (node.path === path) break;
+    // Stops early when the next folder is not in the tree (hidden, or inside an app).
+    node = node.children?.find((child) => isWithin(child.path)) as TreeNode;
+  }
+  renderTree();
+  if (!hint) treeEl.querySelector(".tree-row.current")?.scrollIntoView({ block: "nearest" });
+}
+
 function renderTree(): void {
   const current = panes[active]?.path;
   const html: string[] = [];
@@ -617,6 +643,7 @@ treeEl.addEventListener("click", (ev) => {
     if (node.expanded && !node.children) void loadChildren(node).then(renderTree);
     else renderTree();
   } else {
+    treeHint = node; // keep the tree where the user clicked, not at another copy of the folder
     void navigate(panes[active], node.path);
   }
 });
