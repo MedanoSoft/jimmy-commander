@@ -955,8 +955,15 @@ function applySizes(): void {
 function resizeTo(kind: SplitKind, x: number): void {
   const clamp = (value: number, lo: number, hi: number) => Math.max(lo, Math.min(value, hi));
   const main = $("main").getBoundingClientRect();
-  if (kind === "tree") sizes.tree = Math.round(clamp(x - main.left, 120, main.width * 0.5));
-  else if (kind === "preview") sizes.preview = Math.round(clamp(main.right - x, 180, main.width * 0.6));
+  // Side panels may grow only while the file list keeps a usable width.
+  const MIN_LIST = 260;
+  if (kind === "tree") {
+    const max = main.width - (preview ? previewEl.offsetWidth : 0) - MIN_LIST;
+    sizes.tree = Math.round(clamp(x - main.left, 120, Math.max(120, max)));
+  } else if (kind === "preview") {
+    const max = main.width - treeEl.offsetWidth - MIN_LIST;
+    sizes.preview = Math.round(clamp(main.right - x, 180, Math.max(180, max)));
+  }
   else {
     const box = panesEl.getBoundingClientRect();
     sizes.split = Number(clamp((x - box.left) / box.width, 0.15, 0.85).toFixed(3));

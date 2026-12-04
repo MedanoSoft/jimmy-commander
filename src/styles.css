@@ -287,6 +287,7 @@ main {
 }
 
 .pane {
+  overflow: hidden; /* a squeezed pane must not paint its columns over its neighbours */
   /* Grow factors must add up to at least 1, or the panes leave part of the row empty. */
   flex: calc(var(--split, 0.5) * 100) 1 0;
   min-width: 0;
@@ -555,6 +556,7 @@ body.dragging .tree-row:hover {
 /* Preview pane */
 #preview {
   display: none;
+  background: var(--bg);
   width: var(--preview-w, 320px);
   flex: none;
   flex-direction: column;
