@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
-  <rect x="64" y="64" width="896" height="896" rx="200" fill="#1f6feb"/>
-  <path d="M212 356a48 48 0 0 1 48-48h170l64 68h270a48 48 0 0 1 48 48v292a48 48 0 0 1-48 48H260a48 48 0 0 1-48-48z" fill="#f5c044"/>
-  <path d="M212 450h600v266a48 48 0 0 1-48 48H260a48 48 0 0 1-48-48z" fill="#fbd768"/>
-  <text x="512" y="690" font-family="Helvetica, Arial, sans-serif" font-size="210" font-weight="700" text-anchor="middle" fill="#1f3a6b">JC</text>
-</svg>
