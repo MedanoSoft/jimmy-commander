@@ -33,6 +33,11 @@
   box-sizing: border-box;
 }
 
+/* Elements with their own display value would otherwise ignore the hidden attribute. */
+[hidden] {
+  display: none !important;
+}
+
 html,
 body {
   height: 100%;
@@ -223,7 +228,7 @@ main {
 }
 
 #tree {
-  width: 230px;
+  width: var(--tree-w, 230px);
   flex: none;
   overflow: auto;
   padding: 6px 4px;
@@ -282,13 +287,15 @@ main {
 }
 
 .pane {
-  flex: 1;
+  /* Grow factors must add up to at least 1, or the panes leave part of the row empty. */
+  flex: calc(var(--split, 0.5) * 100) 1 0;
   min-width: 0;
   display: flex;
   flex-direction: column;
 }
 
-.pane + .pane {
+.pane[data-pane="1"] {
+  flex-grow: calc((1 - var(--split, 0.5)) * 100);
   border-left: 1px solid var(--border);
 }
 
@@ -472,6 +479,7 @@ body.dual .col-type {
 }
 
 .menu-item {
+  position: relative;
   display: flex;
   justify-content: space-between;
   gap: 24px;
@@ -516,4 +524,279 @@ body.dual .col-type {
 
 #toast.error {
   border-color: #c42b1c;
+}
+
+/* Drag and drop */
+.drop-target {
+  background: var(--sel) !important;
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+#drag-ghost {
+  position: fixed;
+  z-index: 40;
+  max-width: 420px;
+  padding: 5px 10px;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+body.dragging .row:hover,
+body.dragging .tree-row:hover {
+  background: transparent;
+}
+
+/* Preview pane */
+#preview {
+  display: none;
+  width: var(--preview-w, 320px);
+  flex: none;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  overflow: hidden;
+}
+
+body.preview #preview {
+  display: flex;
+}
+
+.preview-empty {
+  margin: auto;
+  padding: 24px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.preview-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 12px;
+  overflow: auto;
+}
+
+.preview-body img,
+.preview-body video {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 4px;
+}
+
+.preview-body audio {
+  width: 100%;
+}
+
+.preview-body pre {
+  align-self: stretch;
+  flex: 1;
+  margin: 0;
+  padding: 10px;
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: 11px/1.45 ui-monospace, Menlo, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+}
+
+.preview-icon svg {
+  width: 96px;
+  height: 96px;
+}
+
+.preview-info {
+  flex: none;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--border);
+}
+
+.preview-name {
+  margin-bottom: 6px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.preview-row {
+  display: flex;
+  gap: 10px;
+  padding: 2px 0;
+  font-size: 12px;
+}
+
+.preview-row span:first-child {
+  width: 76px;
+  flex: none;
+  color: var(--muted);
+}
+
+.preview-row span:last-child {
+  overflow-wrap: anywhere;
+}
+
+/* Resizable panels */
+.splitter {
+  position: relative;
+  z-index: 5;
+  width: 7px;
+  flex: none;
+  margin: 0 -3px;
+  cursor: col-resize;
+}
+
+.splitter:hover,
+.splitter.active {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+body:not(.preview) .splitter.preview-only,
+body:not(.dual) .splitter.dual-only {
+  display: none;
+}
+
+body.resizing,
+body.resizing * {
+  cursor: col-resize !important;
+}
+
+/* Media in the preview would swallow the mouse while a divider passes over it. */
+body.resizing #preview {
+  pointer-events: none;
+}
+
+/* Submenus */
+.submenu {
+  display: none;
+  position: absolute;
+  top: -5px;
+  left: 100%;
+  min-width: 200px;
+  max-width: 340px;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+}
+
+.has-sub:hover > .submenu {
+  display: block;
+}
+
+#menu.flip .submenu {
+  left: auto;
+  right: 100%;
+}
+
+.submenu .label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Settings dialog */
+#settings {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+
+.dialog {
+  width: 360px;
+  padding: 18px 20px 16px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow);
+}
+
+.dialog h2 {
+  margin: 0 0 14px;
+  font-size: 16px;
+}
+
+.field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.field select {
+  min-width: 150px;
+  height: 28px;
+  font: inherit;
+}
+
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 18px;
+}
+
+.dialog-actions button {
+  height: 28px;
+  padding: 0 16px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.dialog-actions button:hover {
+  background: var(--hover);
+}
+
+/* Archive contents in the preview pane */
+.arc {
+  align-self: stretch;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.arc-head {
+  flex: none;
+  padding: 6px 10px;
+  color: var(--muted);
+  font-size: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.arc-list {
+  flex: 1;
+  overflow: auto;
+  padding: 4px 6px;
+}
+
+.arc-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 3px 4px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
 }

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="es">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -7,52 +7,75 @@
     <link rel="stylesheet" href="/src/styles.css" />
   </head>
   <body>
+    <!-- Text and tooltips are filled in from src/i18n.ts through the data-i18n attributes. -->
     <div id="app">
       <header id="toolbar">
-        <button id="btn-back" class="icon-btn" title="Atrás (Alt+←)">
+        <button id="btn-back" class="icon-btn" data-i18n-title="backTitle">
           <svg viewBox="0 0 16 16"><path d="M9.5 3 4.5 8l5 5" /></svg>
         </button>
-        <button id="btn-forward" class="icon-btn" title="Adelante (Alt+→)">
+        <button id="btn-forward" class="icon-btn" data-i18n-title="forwardTitle">
           <svg viewBox="0 0 16 16"><path d="m6.5 3 5 5-5 5" /></svg>
         </button>
-        <button id="btn-up" class="icon-btn" title="Subir un nivel (Alt+↑)">
+        <button id="btn-up" class="icon-btn" data-i18n-title="upTitle">
           <svg viewBox="0 0 16 16"><path d="M8 13V3.5M3.5 7.5 8 3l4.5 4.5" /></svg>
         </button>
-        <button id="btn-refresh" class="icon-btn" title="Actualizar (⌘R)">
+        <button id="btn-refresh" class="icon-btn" data-i18n-title="refreshTitle">
           <svg viewBox="0 0 16 16"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v3h-3" /></svg>
         </button>
-        <div id="address" title="Clic para escribir una ruta (⌘L)">
+        <div id="address" data-i18n-title="addressTitle">
           <div id="crumbs"></div>
           <input id="address-input" type="text" spellcheck="false" autocomplete="off" hidden />
         </div>
-        <input id="filter" type="search" placeholder="Filtrar (⌘F)" spellcheck="false" autocomplete="off" />
+        <input id="filter" type="search" data-i18n-placeholder="filterPlaceholder" spellcheck="false" autocomplete="off" />
       </header>
 
       <div id="commands">
-        <button data-cmd="new-folder" title="Nueva carpeta (⌘⇧N)">Nueva carpeta</button>
+        <button data-cmd="new-folder" data-i18n="newFolder" data-i18n-title="newFolderTitle"></button>
         <span class="sep"></span>
-        <button data-cmd="cut" title="Cortar (⌘X)">Cortar</button>
-        <button data-cmd="copy" title="Copiar (⌘C)">Copiar</button>
-        <button data-cmd="paste" title="Pegar (⌘V)">Pegar</button>
+        <button data-cmd="cut" data-i18n="cut" data-i18n-title="cutTitle"></button>
+        <button data-cmd="copy" data-i18n="copy" data-i18n-title="copyTitle"></button>
+        <button data-cmd="paste" data-i18n="paste" data-i18n-title="pasteTitle"></button>
         <span class="sep"></span>
-        <button data-cmd="rename" title="Cambiar nombre (F2)">Cambiar nombre</button>
-        <button data-cmd="delete" title="Mover a la papelera (Supr o ⌘⌫)">Eliminar</button>
+        <button data-cmd="rename" data-i18n="rename" data-i18n-title="renameTitle"></button>
+        <button data-cmd="delete" data-i18n="delete" data-i18n-title="deleteTitle"></button>
         <span class="sep dual-only"></span>
-        <button data-cmd="copy-other" class="dual-only" title="Copiar al otro panel (F5)">F5 Copiar →</button>
-        <button data-cmd="move-other" class="dual-only" title="Mover al otro panel (F6)">F6 Mover →</button>
+        <button data-cmd="copy-other" class="dual-only" data-i18n="copyOtherBtn" data-i18n-title="copyOtherTitle"></button>
+        <button data-cmd="move-other" class="dual-only" data-i18n="moveOtherBtn" data-i18n-title="moveOtherTitle"></button>
         <span class="spacer"></span>
-        <button data-cmd="toggle-hidden" id="btn-hidden" title="Mostrar elementos ocultos (⌘⇧.)">Ocultos</button>
-        <button data-cmd="toggle-dual" id="btn-dual" title="Doble panel (⌘D)">Doble panel</button>
+        <button data-cmd="toggle-hidden" id="btn-hidden" data-i18n="hidden" data-i18n-title="hiddenTitle"></button>
+        <button data-cmd="toggle-preview" id="btn-preview" data-i18n="preview" data-i18n-title="previewTitle"></button>
+        <button data-cmd="toggle-dual" id="btn-dual" data-i18n="dual" data-i18n-title="dualTitle"></button>
+        <span class="sep"></span>
+        <button data-cmd="settings" data-i18n="settings" data-i18n-title="settingsTitle"></button>
       </div>
 
       <main>
         <aside id="tree"></aside>
+        <div class="splitter" data-split="tree" data-i18n-title="splitterTitle"></div>
         <section id="panes"></section>
+        <div class="splitter preview-only" data-split="preview" data-i18n-title="splitterTitle"></div>
+        <aside id="preview"></aside>
       </main>
 
       <footer id="status"></footer>
       <div id="menu" hidden></div>
       <div id="toast" hidden></div>
+
+      <div id="settings" hidden>
+        <div class="dialog">
+          <h2 data-i18n="settingsHeading"></h2>
+          <label class="field">
+            <span data-i18n="language"></span>
+            <select id="lang">
+              <option value="en">English</option>
+              <option value="es">Español</option>
+            </select>
+          </label>
+          <div class="dialog-actions">
+            <button id="settings-close" data-i18n="close"></button>
+          </div>
+        </div>
+      </div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

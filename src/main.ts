@@ -1,4 +1,6 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { count, getLang, setLang, t, type Key, type Lang } from "./i18n";
 
 interface Entry {
   name: string;
@@ -13,7 +15,7 @@ interface Entry {
 interface Place {
   name: string;
   path: string;
-  kind: "home" | "folder" | "drive";
+  kind: "home" | "folder" | "drive" | "volume";
 }
 
 type SortKey = "name" | "modified" | "type" | "size";
@@ -40,10 +42,14 @@ interface Pane {
 interface TreeNode {
   id: number;
   name: string;
+  /** Set for the built-in places, whose label follows the language. */
+  labelKey: Key | null;
   path: string;
   kind: Place["kind"];
   depth: number;
   expanded: boolean;
+  /** False once the folder is known to hold no subfolders: no expand arrow. */
+  hasChildren: boolean;
   children: TreeNode[] | null;
   gapBefore: boolean;
 }
@@ -52,7 +58,8 @@ interface MenuItem {
   label: string;
   key?: string;
   disabled?: boolean;
-  action: () => void;
+  action?: () => void;
+  children?: MenuItem[];
 }
 
 const $ = <T extends HTMLElement>(sel: string) => document.querySelector(sel) as T;
@@ -63,17 +70,21 @@ const filterInput = $<HTMLInputElement>("#filter");
 const treeEl = $("#tree");
 const panesEl = $("#panes");
 const statusEl = $("#status");
+const previewEl = $("#preview");
 const menuEl = $("#menu");
 const toastEl = $("#toast");
 
-const collator = new Intl.Collator("es", { numeric: true, sensitivity: "base" });
-const dateFmt = new Intl.DateTimeFormat("es", { dateStyle: "short", timeStyle: "short" });
-const numFmt = new Intl.NumberFormat("es", { maximumFractionDigits: 1 });
+let collator = new Intl.Collator("en", { numeric: true, sensitivity: "base" });
+let dateFmt = new Intl.DateTimeFormat("en", { dateStyle: "short", timeStyle: "short" });
+let numFmt = new Intl.NumberFormat("en", { maximumFractionDigits: 1 });
 
 const panes: Pane[] = [];
 let active = 0;
 let dual = false;
 let showHidden = false;
+let preview = false;
+/** Panel sizes set by dragging the dividers; a missing key means the stylesheet default. */
+let sizes: { tree?: number; preview?: number; split?: number } = {};
 let home = "/";
 let clipboard: { paths: string[]; cut: boolean } | null = null;
 let renaming = false;
@@ -107,10 +118,10 @@ function isFolder(e: Entry): boolean {
 }
 
 function typeLabel(e: Entry): string {
-  if (isPackage(e)) return "Aplicación";
-  if (e.is_dir) return "Carpeta de archivos";
+  if (isPackage(e)) return t("typeApp");
+  if (e.is_dir) return t("typeFolder");
   const ext = extOf(e);
-  return ext ? `Archivo ${ext.toUpperCase()}` : "Archivo";
+  return ext ? t("typeFileExt", { ext: ext.toUpperCase() }) : t("typeFile");
 }
 
 function formatSize(bytes: number): string {
@@ -151,12 +162,12 @@ function iconFor(e: Entry): string {
 }
 
 let toastTimer = 0;
-function toast(message: string, isError = false): void {
+function toast(message: string, isError = false, sticky = false): void {
   toastEl.textContent = message;
   toastEl.classList.toggle("error", isError);
   toastEl.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (toastEl.hidden = true), isError ? 6000 : 3000);
+  if (!sticky) toastTimer = window.setTimeout(() => (toastEl.hidden = true), isError ? 6000 : 3000);
 }
 
 function fail(err: unknown): void {
@@ -166,7 +177,7 @@ function fail(err: unknown): void {
 function saveState(): void {
   localStorage.setItem(
     "jc-state",
-    JSON.stringify({ dual, showHidden, paths: panes.map((p) => p.path) }),
+    JSON.stringify({ lang: getLang(), dual, showHidden, preview, sizes, paths: panes.map((p) => p.path) }),
   );
 }
 
@@ -228,8 +239,12 @@ function createPane(index: number): Pane {
       if (!pane.selected.delete(path)) pane.selected.add(path);
       pane.anchor = i;
     } else {
-      pane.selected = new Set([path]);
+      // Pressing an already selected row may start a drag of the whole selection,
+      // so narrowing to this row waits for mouseup.
+      const keep = pane.selected.has(path);
+      if (!keep) pane.selected = new Set([path]);
       pane.anchor = i;
+      press = { pane, x: ev.clientX, y: ev.clientY, collapseTo: keep ? i : null };
     }
     pane.cursor = i;
     paint(pane);
@@ -290,22 +305,22 @@ function computeView(pane: Pane): void {
   pane.cursor = Math.max(0, Math.min(pane.cursor, pane.view.length - 1));
 }
 
-const COLUMNS: [SortKey, string, string][] = [
-  ["name", "Nombre", ""],
-  ["modified", "Fecha de modificación", ""],
-  ["type", "Tipo", "col-type"],
-  ["size", "Tamaño", ""],
+const COLUMNS: [SortKey, Key, string][] = [
+  ["name", "colName", ""],
+  ["modified", "colModified", ""],
+  ["type", "colType", "col-type"],
+  ["size", "colSize", ""],
 ];
 
 function renderPane(pane: Pane): void {
   pane.pathEl.innerHTML = `<bdi>${esc(pane.path)}</bdi>`;
   pane.colsEl.innerHTML = COLUMNS.map(([key, label, cls]) => {
     const mark = pane.sortKey === key ? `<span class="sort-mark">${pane.sortAsc ? "▲" : "▼"}</span>` : "";
-    return `<div data-sort="${key}" class="${cls}">${label}${mark}</div>`;
+    return `<div data-sort="${key}" class="${cls}">${t(label)}${mark}</div>`;
   }).join("");
 
   if (pane.view.length === 0) {
-    const why = pane.filter ? "Ningún elemento coincide con el filtro." : "Esta carpeta está vacía.";
+    const why = pane.filter ? t("emptyFilter") : t("emptyFolder");
     pane.rowsEl.innerHTML = `<div class="empty">${why}</div>`;
   } else {
     pane.rowsEl.innerHTML = pane.view
@@ -361,7 +376,7 @@ async function navigate(pane: Pane, rawPath: string, push = true, select?: strin
   if (path === "~" || path.startsWith("~/")) path = home + path.slice(1);
   if (path.length > 1) path = path.replace(/\/+$/, "") || "/";
   if (!path.startsWith("/")) {
-    toast("Escribe una ruta absoluta, por ejemplo /Users o ~/Documents", true);
+    toast(t("absPath"), true);
     return false;
   }
   let entries: Entry[];
@@ -468,7 +483,7 @@ function renderCrumbs(): void {
   const path = panes[active].path;
   const parts = path.split("/").filter(Boolean);
   let acc = "";
-  const crumbs = [`<span class="crumb" data-path="/">Este Mac</span>`];
+  const crumbs = [`<span class="crumb" data-path="/">${esc(t("thisMac"))}</span>`];
   for (const part of parts) {
     acc += `/${part}`;
     crumbs.push(`<span class="crumb" data-path="${esc(acc)}">${esc(part)}</span>`);
@@ -506,15 +521,17 @@ function updateChrome(): void {
   setDisabled('[data-cmd="paste"]', !clipboard);
   $("#btn-hidden").classList.toggle("on", showHidden);
   $("#btn-dual").classList.toggle("on", dual);
+  $("#btn-preview").classList.toggle("on", preview);
+  schedulePreview();
 
-  const parts = [`${pane.view.length} ${pane.view.length === 1 ? "elemento" : "elementos"}`];
+  const parts = [count(pane.view.length, "item1", "itemN")];
   if (selection.length) {
     const bytes = selection.reduce((sum, e) => sum + (e.is_dir ? 0 : e.size), 0);
     const files = selection.some((e) => !e.is_dir) ? ` · ${formatSize(bytes)}` : "";
-    parts.push(`${selection.length} ${selection.length === 1 ? "seleccionado" : "seleccionados"}${files}`);
+    parts.push(count(selection.length, "selected1", "selectedN") + files);
   }
   if (clipboard) {
-    parts.push(`${clipboard.paths.length} en el portapapeles (${clipboard.cut ? "cortar" : "copiar"})`);
+    parts.push(t(clipboard.cut ? "clipCut" : "clipCopy", { n: clipboard.paths.length }));
   }
   statusEl.innerHTML = parts.map((p) => `<span>${esc(p)}</span>`).join("");
 }
@@ -525,10 +542,12 @@ function makeNode(name: string, path: string, kind: Place["kind"], depth: number
   const node: TreeNode = {
     id: nextNodeId++,
     name,
+    labelKey: null,
     path,
     kind,
     depth,
     expanded: false,
+    hasChildren: true,
     children: null,
     gapBefore: false,
   };
@@ -537,17 +556,21 @@ function makeNode(name: string, path: string, kind: Place["kind"], depth: number
 }
 
 async function loadChildren(node: TreeNode): Promise<void> {
-  let entries: Entry[] = [];
+  let dirs: { name: string; path: string; has_children: boolean }[] = [];
   try {
-    entries = await invoke<Entry[]>("list_dir", { path: node.path });
+    dirs = await invoke("list_subdirs", { path: node.path, showHidden });
   } catch {
     // Unreadable folder: show it as empty rather than failing the tree.
   }
   const previous = new Map((node.children ?? []).map((c) => [c.path, c]));
-  node.children = entries
-    .filter((e) => isFolder(e) && (showHidden || !e.hidden))
+  node.children = dirs
     .sort((a, b) => collator.compare(a.name, b.name))
-    .map((e) => previous.get(e.path) ?? makeNode(e.name, e.path, "folder", node.depth + 1));
+    .map((dir) => {
+      const child = previous.get(dir.path) ?? makeNode(dir.name, dir.path, "folder", node.depth + 1);
+      child.hasChildren = dir.has_children;
+      return child;
+    });
+  node.hasChildren = node.children.length > 0;
 }
 
 function walkTree(visit: (node: TreeNode) => void, nodes = treeRoots): void {
@@ -572,10 +595,10 @@ function renderTree(): void {
   const emit = (nodes: TreeNode[]) => {
     for (const node of nodes) {
       if (node.gapBefore) html.push('<div class="tree-gap"></div>');
-      const leaf = node.children?.length === 0;
-      const icon = node.kind === "home" ? HOME_ICON : node.kind === "drive" ? DRIVE_ICON : FOLDER_ICON;
+      const leaf = !node.hasChildren;
+      const icon = node.kind === "home" ? HOME_ICON : node.kind === "drive" || node.kind === "volume" ? DRIVE_ICON : FOLDER_ICON;
       html.push(
-        `<div class="tree-row${node.path === current ? " current" : ""}" data-id="${node.id}" style="padding-left:${node.depth * 14}px" title="${esc(node.path)}"><span class="twisty${leaf ? " leaf" : ""}">${node.expanded ? "▼" : "▶"}</span>${icon}<span class="tree-label">${esc(node.name)}</span></div>`,
+        `<div class="tree-row${node.path === current ? " current" : ""}" data-id="${node.id}" style="padding-left:${node.depth * 14}px" title="${esc(node.path)}"><span class="twisty${leaf ? " leaf" : ""}">${node.expanded ? "▼" : "▶"}</span>${icon}<span class="tree-label">${esc(node.labelKey ? t(node.labelKey) : node.name)}</span></div>`,
       );
       if (node.expanded && node.children) emit(node.children);
     }
@@ -621,12 +644,18 @@ async function transfer(sources: string[], destDir: string, move: boolean): Prom
   if (!sources.length) return;
   let created: string[] | undefined;
   try {
-    created = await invoke<string[]>(move ? "move_items" : "copy_items", { sources, destDir });
+    created = await invoke<string[]>(move ? "move_items" : "copy_items", {
+      sources,
+      destDir,
+      suffix: t("copySuffix"),
+    });
   } catch (err) {
     fail(err);
   }
   // Reload even after an error: earlier items in the batch may have gone through.
   await reloadAll(panes[active].path === destDir ? created : undefined);
+  // A drop can land on a tree folder that no pane is showing.
+  await refreshTree();
 }
 
 async function paste(): Promise<void> {
@@ -648,11 +677,15 @@ async function toOtherPane(move: boolean): Promise<void> {
 }
 
 async function trashSelection(): Promise<void> {
-  const paths = selectedEntries(panes[active]).map((e) => e.path);
+  const pane = panes[active];
+  const paths = selectedEntries(pane).map((e) => e.path);
   if (!paths.length) return;
+  const firstIndex = pane.view.findIndex((e) => pane.selected.has(e.path));
+  let deleted = false;
   try {
     await invoke("trash_items", { paths });
-    toast(paths.length === 1 ? "1 elemento movido a la papelera" : `${paths.length} elementos movidos a la papelera`);
+    deleted = true;
+    toast(count(paths.length, "trashed1", "trashedN"));
   } catch (err) {
     fail(err);
   }
@@ -662,12 +695,14 @@ async function trashSelection(): Promise<void> {
     if (!clipboard.paths.length) clipboard = null;
   }
   await reloadAll();
+  // Land on the item that took the deleted one's place, or the last one if it was at the end.
+  if (deleted && panes[active] === pane) moveCursor(pane, firstIndex, false);
 }
 
 async function newFolder(): Promise<void> {
   const pane = panes[active];
   try {
-    const path = await invoke<string>("create_dir", { parent: pane.path, name: "Nueva carpeta" });
+    const path = await invoke<string>("create_dir", { parent: pane.path, name: t("newFolderName") });
     if (pane.filter) {
       pane.filter = "";
       filterInput.value = "";
@@ -769,7 +804,429 @@ const COMMANDS: Record<string, () => void> = {
   "move-other": () => void toOtherPane(true),
   "toggle-hidden": toggleHidden,
   "toggle-dual": toggleDual,
+  "toggle-preview": togglePreview,
+  settings: openSettings,
 };
+
+// ---------- preview pane ----------
+
+const IMAGE_EXTS = new Set("png jpg jpeg gif webp svg bmp ico heic heif tif tiff avif".split(" "));
+const VIDEO_EXTS = new Set("mp4 m4v mov webm".split(" "));
+const AUDIO_EXTS = new Set("mp3 wav m4a aac flac ogg".split(" "));
+/** Formats Quick Look renders better than a raw text dump. */
+const QUICKLOOK_FIRST = new Set(
+  "pdf doc docx xls xlsx ppt pptx pages numbers key rtf psd ai eps dmg zip epub".split(" "),
+);
+
+interface ArchiveNode {
+  isDir: boolean;
+  children: Map<string, ArchiveNode>;
+}
+
+/** Turns an archive's flat path list into an indented tree, folders first. */
+function archiveTree(paths: string[], base: Entry): { html: string; total: number } {
+  const root: ArchiveNode = { isDir: true, children: new Map() };
+  for (const path of paths) {
+    const parts = path.split("/").filter((part) => part && part !== ".");
+    let node = root;
+    parts.forEach((part, i) => {
+      // Anything with something below it is a folder, even if the archive never lists it.
+      const isDir = i < parts.length - 1 || path.endsWith("/");
+      let child = node.children.get(part);
+      if (!child) node.children.set(part, (child = { isDir, children: new Map() }));
+      else if (isDir) child.isDir = true;
+      node = child;
+    });
+  }
+  let total = 0;
+  const emit = (node: ArchiveNode, depth: number): string =>
+    [...node.children]
+      .sort(([an, a], [bn, b]) => Number(b.isDir) - Number(a.isDir) || collator.compare(an, bn))
+      .map(([name, child]) => {
+        total++;
+        const icon = iconFor({ ...base, name, is_dir: child.isDir });
+        return `<div class="arc-row" style="padding-left:${4 + depth * 16}px">${icon}<span>${esc(name)}</span></div>${emit(child, depth + 1)}`;
+      })
+      .join("");
+  return { html: emit(root, 0), total };
+}
+
+let previewKey = "";
+let previewTimer = 0;
+let previewToken = 0;
+
+function schedulePreview(): void {
+  if (!preview) return;
+  clearTimeout(previewTimer);
+  previewTimer = window.setTimeout(() => void renderPreview(), 120);
+}
+
+function previewInfo(e: Entry): string {
+  const rows: [string, string][] = [[t("infoType"), typeLabel(e)]];
+  if (!e.is_dir) rows.push([t("infoSize"), formatSize(e.size)]);
+  if (e.modified) rows.push([t("infoModified"), dateFmt.format(e.modified)]);
+  rows.push([t("infoLocation"), parentOf(e.path) ?? "/"]);
+  return `<div class="preview-info"><div class="preview-name">${esc(e.name)}</div>${rows
+    .map(([k, v]) => `<div class="preview-row"><span>${esc(k)}</span><span>${esc(v)}</span></div>`)
+    .join("")}</div>`;
+}
+
+async function renderPreview(): Promise<void> {
+  const selection = selectedEntries(panes[active]);
+  const entry = selection.length === 1 ? selection[0] : null;
+  const key = entry ? `${entry.path}|${entry.modified}|${entry.size}` : `#${selection.length}`;
+  if (key === previewKey) return;
+  previewKey = key;
+  const token = ++previewToken;
+  if (!entry) {
+    const message = selection.length
+      ? t("previewSelected", { n: selection.length })
+      : t("previewNone");
+    previewEl.innerHTML = `<div class="preview-empty">${esc(message)}</div>`;
+    return;
+  }
+  const info = previewInfo(entry);
+  // A newer selection may have replaced this one while its preview was loading.
+  const show = (body: string) => {
+    if (token === previewToken) previewEl.innerHTML = `<div class="preview-body">${body}</div>${info}`;
+  };
+  const bigIcon = `<div class="preview-icon">${iconFor(entry)}</div>`;
+  const ext = extOf(entry);
+  const src = esc(convertFileSrc(entry.path));
+
+  if (entry.is_dir) return show(bigIcon); // folders and app bundles: Quick Look hangs on apps
+  if (isArchive(entry)) {
+    show(bigIcon);
+    try {
+      const listing = await invoke<{ entries: string[]; truncated: boolean }>("list_archive", {
+        path: entry.path,
+      });
+      const { html: rows, total: n } = archiveTree(listing.entries, entry);
+      const head = listing.truncated ? t("archiveFirst", { n }) : count(n, "item1", "itemN");
+      show(`<div class="arc"><div class="arc-head">${esc(head)}</div><div class="arc-list">${rows}</div></div>`);
+    } catch {
+      // Unreadable archive (damaged, encrypted names): the icon and details stay.
+    }
+    return;
+  }
+  if (IMAGE_EXTS.has(ext)) return show(`<img src="${src}" alt="" />`);
+  if (VIDEO_EXTS.has(ext)) return show(`<video src="${src}" controls preload="metadata"></video>`);
+  if (AUDIO_EXTS.has(ext)) return show(`${bigIcon}<audio src="${src}" controls></audio>`);
+
+  show(bigIcon);
+  let text: string | null = null;
+  if (!QUICKLOOK_FIRST.has(ext)) {
+    text = await invoke<string | null>("preview_text", { path: entry.path }).catch(() => null);
+  }
+  if (text !== null) return show(`<pre>${esc(text)}</pre>`);
+  try {
+    const png = await invoke<string>("quicklook_thumbnail", { path: entry.path });
+    show(`<img src="${esc(convertFileSrc(png))}" alt="" />`);
+  } catch {
+    // Nothing can render it: the icon and details stay.
+  }
+}
+
+function togglePreview(): void {
+  preview = !preview;
+  document.body.classList.toggle("preview", preview);
+  previewKey = "";
+  if (!preview) previewEl.innerHTML = ""; // also stops any playing media
+  saveState();
+  updateChrome();
+}
+
+// ---------- resizable panels ----------
+
+type SplitKind = "tree" | "preview" | "split";
+
+function applySizes(): void {
+  const set = (name: string, value: string | undefined) =>
+    value === undefined
+      ? document.documentElement.style.removeProperty(name)
+      : document.documentElement.style.setProperty(name, value);
+  set("--tree-w", sizes.tree === undefined ? undefined : `${sizes.tree}px`);
+  set("--preview-w", sizes.preview === undefined ? undefined : `${sizes.preview}px`);
+  set("--split", sizes.split === undefined ? undefined : String(sizes.split));
+}
+
+function resizeTo(kind: SplitKind, x: number): void {
+  const clamp = (value: number, lo: number, hi: number) => Math.max(lo, Math.min(value, hi));
+  const main = $("main").getBoundingClientRect();
+  if (kind === "tree") sizes.tree = Math.round(clamp(x - main.left, 120, main.width * 0.5));
+  else if (kind === "preview") sizes.preview = Math.round(clamp(main.right - x, 180, main.width * 0.6));
+  else {
+    const box = panesEl.getBoundingClientRect();
+    sizes.split = Number(clamp((x - box.left) / box.width, 0.15, 0.85).toFixed(3));
+  }
+  applySizes();
+}
+
+let resizing: { kind: SplitKind; el: HTMLElement } | null = null;
+
+function endResize(): void {
+  if (!resizing) return;
+  resizing.el.classList.remove("active");
+  resizing = null;
+  document.body.classList.remove("resizing");
+  saveState();
+}
+
+$("main").addEventListener("mousedown", (ev) => {
+  const el = (ev.target as HTMLElement).closest<HTMLElement>(".splitter");
+  if (!el || ev.button !== 0) return;
+  ev.preventDefault();
+  resizing = { kind: el.dataset.split as SplitKind, el };
+  el.classList.add("active");
+  document.body.classList.add("resizing");
+});
+
+$("main").addEventListener("dblclick", (ev) => {
+  const el = (ev.target as HTMLElement).closest<HTMLElement>(".splitter");
+  if (!el) return;
+  delete sizes[el.dataset.split as SplitKind];
+  applySizes();
+  saveState();
+});
+
+document.addEventListener("mousemove", (ev) => {
+  if (resizing) resizeTo(resizing.kind, ev.clientX);
+});
+document.addEventListener("mouseup", endResize);
+window.addEventListener("blur", endResize);
+
+// ---------- drag and drop ----------
+
+interface DropTarget {
+  path: string;
+  el: HTMLElement;
+}
+
+let press: { pane: Pane; x: number; y: number; collapseTo: number | null } | null = null;
+let drag: { paths: string[]; ghost: HTMLElement; target: string | null; copy: boolean } | null = null;
+let highlighted: HTMLElement | null = null;
+
+function setDropHighlight(el: HTMLElement | null): void {
+  if (highlighted === el) return;
+  highlighted?.classList.remove("drop-target");
+  highlighted = el;
+  el?.classList.add("drop-target");
+}
+
+/** The folder a drop at this point would land in: a folder row, a tree node, or the pane itself. */
+function dropTargetAt(x: number, y: number, dragged: string[]): DropTarget | null {
+  const el = document.elementFromPoint(x, y) as HTMLElement | null;
+  if (!el) return null;
+  const treeRow = el.closest<HTMLElement>(".tree-row");
+  if (treeRow) {
+    const node = nodesById.get(Number(treeRow.dataset.id));
+    return node ? { path: node.path, el: treeRow } : null;
+  }
+  const paneEl = el.closest<HTMLElement>(".pane");
+  if (!paneEl) return null;
+  const pane = panes[Number(paneEl.dataset.pane)];
+  const row = el.closest<HTMLElement>(".row");
+  if (row) {
+    const entry = pane.view[Number(row.dataset.i)];
+    if (entry && isFolder(entry) && !dragged.includes(entry.path)) return { path: entry.path, el: row };
+  }
+  return { path: pane.path, el: pane.rowsEl };
+}
+
+function volumeOf(path: string): string {
+  return path.startsWith("/Volumes/") ? path.split("/").slice(0, 3).join("/") : "/";
+}
+
+function baseName(path: string): string {
+  return path === "/" ? t("thisMac") : path.slice(path.lastIndexOf("/") + 1);
+}
+
+function autoScroll(x: number, y: number): void {
+  const rows = (document.elementFromPoint(x, y) as HTMLElement | null)?.closest<HTMLElement>(".rows, #tree");
+  if (!rows) return;
+  const box = rows.getBoundingClientRect();
+  if (y < box.top + 28) rows.scrollTop -= 14;
+  else if (y > box.bottom - 28) rows.scrollTop += 14;
+}
+
+function updateDrag(ev: MouseEvent): void {
+  if (!drag) return;
+  drag.ghost.style.left = `${ev.clientX + 14}px`;
+  drag.ghost.style.top = `${ev.clientY + 16}px`;
+  autoScroll(ev.clientX, ev.clientY);
+  const what = drag.paths.length === 1 ? baseName(drag.paths[0]) : count(drag.paths.length, "item1", "itemN");
+  const target = dropTargetAt(ev.clientX, ev.clientY, drag.paths);
+  drag.target = null;
+  if (target) {
+    // Like Explorer: move within a volume, copy across volumes; Option forces a copy.
+    drag.copy = ev.altKey || volumeOf(target.path) !== volumeOf(drag.paths[0]);
+    const intoItself = drag.paths.some((p) => target.path === p || target.path.startsWith(`${p}/`));
+    const alreadyThere = !drag.copy && drag.paths.every((p) => parentOf(p) === target.path);
+    if (!intoItself && !alreadyThere) {
+      drag.target = target.path;
+      setDropHighlight(target.el);
+      drag.ghost.textContent = t(drag.copy ? "dragCopy" : "dragMove", { what, dest: baseName(target.path) });
+      return;
+    }
+  }
+  setDropHighlight(null);
+  drag.ghost.textContent = what;
+}
+
+function endDrag(): void {
+  press = null;
+  if (!drag) return;
+  drag.ghost.remove();
+  drag = null;
+  setDropHighlight(null);
+  document.body.classList.remove("dragging");
+}
+
+document.addEventListener("mousemove", (ev) => {
+  if (!press) return;
+  if (!drag) {
+    if (Math.hypot(ev.clientX - press.x, ev.clientY - press.y) < 6) return;
+    const paths = selectedEntries(press.pane).map((e) => e.path);
+    if (!paths.length || renaming) {
+      press = null;
+      return;
+    }
+    const ghost = document.createElement("div");
+    ghost.id = "drag-ghost";
+    document.body.append(ghost);
+    document.body.classList.add("dragging");
+    drag = { paths, ghost, target: null, copy: false };
+  }
+  updateDrag(ev);
+});
+
+document.addEventListener("mouseup", () => {
+  if (drag) {
+    const { paths, target, copy } = drag;
+    endDrag();
+    if (target) void transfer(paths, target, !copy);
+    return;
+  }
+  if (press && press.collapseTo !== null) {
+    const { pane, collapseTo } = press;
+    const entry = pane.view[collapseTo];
+    if (entry) {
+      pane.selected = new Set([entry.path]);
+      paint(pane);
+    }
+  }
+  press = null;
+});
+
+window.addEventListener("blur", endDrag);
+
+// Files dragged in from Finder or other apps: always a copy, never a move.
+void getCurrentWebview().onDragDropEvent((event) => {
+  const payload = event.payload;
+  if (payload.type === "leave") {
+    setDropHighlight(null);
+    return;
+  }
+  const x = payload.position.x / window.devicePixelRatio;
+  const y = payload.position.y / window.devicePixelRatio;
+  const target = dropTargetAt(x, y, []);
+  if (payload.type === "drop") {
+    setDropHighlight(null);
+    if (target && payload.paths.length) void transfer(payload.paths, target.path, false);
+  } else {
+    setDropHighlight(target?.el ?? null);
+  }
+});
+
+// ---------- archives ----------
+
+const ARCHIVE_RE = /\.(zip|tar|tgz|tbz2?|txz|7z|rar|gz|bz2|iso|cpio)$|\.tar\.(xz|zst)$/i;
+
+function isArchive(e: Entry): boolean {
+  return !e.is_dir && ARCHIVE_RE.test(e.name);
+}
+
+/** Archive name without its extension; mirrors `archive_stem` in the backend. */
+function archiveStem(name: string): string {
+  const double = /\.tar\.(gz|bz2|xz|zst)$/i.exec(name);
+  if (double && double.index > 0) return name.slice(0, double.index);
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(0, dot) : name;
+}
+
+async function extractSelection(intoFolder: boolean): Promise<void> {
+  const archives = selectedEntries(panes[active]).filter(isArchive);
+  if (!archives.length) return;
+  toast(t("extracting"), false, true);
+  const created: string[] = [];
+  let failure: unknown = null;
+  for (const archive of archives) {
+    try {
+      created.push(...(await invoke<string[]>("extract_archive", { path: archive.path, intoFolder })));
+    } catch (err) {
+      failure = err;
+      break;
+    }
+  }
+  await reloadAll(created.length ? created : undefined);
+  if (failure !== null) fail(failure);
+  else toast(count(archives.length, "extracted1", "extractedN"));
+}
+
+// ---------- language and settings ----------
+
+const settingsEl = $("#settings");
+const langSelect = $<HTMLSelectElement>("#lang");
+
+/** Fills every static label, tooltip and placeholder from the current language. */
+function applyLanguage(): void {
+  const lang = getLang();
+  document.documentElement.lang = lang;
+  collator = new Intl.Collator(lang, { numeric: true, sensitivity: "base" });
+  dateFmt = new Intl.DateTimeFormat(lang, { dateStyle: "short", timeStyle: "short" });
+  numFmt = new Intl.NumberFormat(lang, { maximumFractionDigits: 1 });
+  document.querySelectorAll<HTMLElement>("[data-i18n]").forEach((el) => {
+    el.textContent = t(el.dataset.i18n as Key);
+  });
+  document.querySelectorAll<HTMLElement>("[data-i18n-title]").forEach((el) => {
+    el.title = t(el.dataset.i18nTitle as Key);
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-i18n-placeholder]").forEach((el) => {
+    el.placeholder = t(el.dataset.i18nPlaceholder as Key);
+  });
+}
+
+function changeLanguage(lang: Lang): void {
+  setLang(lang);
+  applyLanguage();
+  panes.forEach((p) => {
+    computeView(p); // sort order and type names depend on the language
+    renderPane(p);
+  });
+  renderCrumbs();
+  renderTree();
+  previewKey = "";
+  updateChrome();
+  saveState();
+}
+
+function openSettings(): void {
+  hideMenu();
+  langSelect.value = getLang();
+  settingsEl.hidden = false;
+  langSelect.focus();
+}
+
+function closeSettings(): void {
+  settingsEl.hidden = true;
+  panes[active].rowsEl.focus();
+}
+
+langSelect.addEventListener("change", () => changeLanguage(langSelect.value as Lang));
+$("#settings-close").addEventListener("click", closeSettings);
+settingsEl.addEventListener("mousedown", (ev) => {
+  if (ev.target === settingsEl) closeSettings();
+});
 
 // ---------- context menu ----------
 
@@ -779,50 +1236,64 @@ function shellAction(command: string, path: string): () => void {
 
 function copyPaths(paths: string[]): void {
   navigator.clipboard.writeText(paths.join("\n")).then(
-    () => toast("Ruta copiada"),
-    () => toast("No se pudo copiar la ruta", true),
+    () => toast(t("pathCopied")),
+    () => toast(t("pathCopyFailed"), true),
   );
 }
 
 function itemMenu(pane: Pane): (MenuItem | null)[] {
   const selection = selectedEntries(pane);
   const single = selection.length === 1 ? selection[0] : null;
-  const items: (MenuItem | null)[] = [{ label: "Abrir", key: "Intro", action: () => void openSelection() }];
+  const items: (MenuItem | null)[] = [{ label: t("open"), key: t("keyEnter"), action: () => void openSelection() }];
   if (single && isFolder(single)) {
-    items.push({ label: "Abrir en Terminal", action: shellAction("open_in_terminal", single.path) });
+    items.push({ label: t("openTerminal"), action: shellAction("open_in_terminal", single.path) });
   }
-  if (single) items.push({ label: "Mostrar en Finder", action: shellAction("reveal_in_finder", single.path) });
+  if (single) items.push({ label: t("revealFinder"), action: shellAction("reveal_in_finder", single.path) });
+  const archives = selection.filter(isArchive);
+  if (archives.length && archives.length === selection.length) {
+    const toFolder =
+      archives.length === 1
+        ? t("extractTo", { name: `${archiveStem(archives[0].name)}/` })
+        : t("extractToEach");
+    items.push(null, {
+      label: t("extract"),
+      children: [
+        { label: t("extractHere"), action: () => void extractSelection(false) },
+        { label: toFolder, action: () => void extractSelection(true) },
+      ],
+    });
+  }
   items.push(
     null,
-    { label: "Cortar", key: "⌘X", action: COMMANDS.cut },
-    { label: "Copiar", key: "⌘C", action: COMMANDS.copy },
-    { label: "Pegar", key: "⌘V", disabled: !clipboard, action: COMMANDS.paste },
+    { label: t("cut"), key: "⌘X", action: COMMANDS.cut },
+    { label: t("copy"), key: "⌘C", action: COMMANDS.copy },
+    { label: t("paste"), key: "⌘V", disabled: !clipboard, action: COMMANDS.paste },
   );
   if (dual) {
     items.push(
       null,
-      { label: "Copiar al otro panel", key: "F5", action: COMMANDS["copy-other"] },
-      { label: "Mover al otro panel", key: "F6", action: COMMANDS["move-other"] },
+      { label: t("copyToOther"), key: "F5", action: COMMANDS["copy-other"] },
+      { label: t("moveToOther"), key: "F6", action: COMMANDS["move-other"] },
     );
   }
   items.push(
     null,
-    { label: "Copiar ruta", action: () => copyPaths(selection.map((e) => e.path)) },
-    { label: "Cambiar nombre", key: "F2", disabled: !single, action: startRename },
-    { label: "Eliminar", key: "⌘⌫", action: COMMANDS.delete },
+    { label: t("copyPath"), action: () => copyPaths(selection.map((e) => e.path)) },
+    { label: t("rename"), key: "F2", disabled: !single, action: startRename },
+    { label: t("delete"), key: "⌘⌫", action: COMMANDS.delete },
   );
   return items;
 }
 
 function backgroundMenu(pane: Pane): (MenuItem | null)[] {
   return [
-    { label: "Nueva carpeta", key: "⌘⇧N", action: COMMANDS["new-folder"] },
-    { label: "Pegar", key: "⌘V", disabled: !clipboard, action: COMMANDS.paste },
+    { label: t("newFolder"), key: "⌘⇧N", action: COMMANDS["new-folder"] },
+    { label: t("paste"), key: "⌘V", disabled: !clipboard, action: COMMANDS.paste },
     null,
-    { label: "Actualizar", key: "⌘R", action: () => void reloadAll() },
-    { label: "Abrir en Terminal", action: shellAction("open_in_terminal", pane.path) },
-    { label: "Mostrar en Finder", action: shellAction("reveal_in_finder", pane.path) },
-    { label: "Copiar ruta", action: () => copyPaths([pane.path]) },
+    { label: t("refresh"), key: "⌘R", action: () => void reloadAll() },
+    { label: t("openTerminal"), action: shellAction("open_in_terminal", pane.path) },
+    { label: t("revealFinder"), action: shellAction("reveal_in_finder", pane.path) },
+    { label: t("copyPath"), action: () => copyPaths([pane.path]) },
   ];
 }
 
@@ -830,15 +1301,20 @@ let menuItems: (MenuItem | null)[] = [];
 
 function showMenu(x: number, y: number, items: (MenuItem | null)[]): void {
   menuItems = items;
+  // `id` is the item's index, or "parent.child" inside a submenu.
+  const itemHtml = (item: MenuItem, id: string): string =>
+    item.children
+      ? `<div class="menu-item has-sub"><span>${esc(item.label)}</span><span class="key">›</span><div class="submenu">${item.children
+          .map((child, j) => itemHtml(child, `${id}.${j}`))
+          .join("")}</div></div>`
+      : `<div class="menu-item${item.disabled ? " disabled" : ""}" data-i="${id}"><span class="label">${esc(item.label)}</span><span class="key">${item.key ?? ""}</span></div>`;
   menuEl.innerHTML = items
-    .map((item, i) =>
-      item
-        ? `<div class="menu-item${item.disabled ? " disabled" : ""}" data-i="${i}"><span>${esc(item.label)}</span><span class="key">${item.key ?? ""}</span></div>`
-        : '<div class="menu-sep"></div>',
-    )
+    .map((item, i) => (item ? itemHtml(item, String(i)) : '<div class="menu-sep"></div>'))
     .join("");
   menuEl.hidden = false;
   const { offsetWidth: w, offsetHeight: h } = menuEl;
+  // Open submenus to the left when there is no room on the right.
+  menuEl.classList.toggle("flip", x + w + 300 > window.innerWidth);
   menuEl.style.left = `${Math.max(4, Math.min(x, window.innerWidth - w - 4))}px`;
   menuEl.style.top = `${Math.max(4, Math.min(y, window.innerHeight - h - 4))}px`;
 }
@@ -848,10 +1324,12 @@ function hideMenu(): void {
 }
 
 menuEl.addEventListener("click", (ev) => {
-  const el = (ev.target as HTMLElement).closest<HTMLElement>(".menu-item");
+  const el = (ev.target as HTMLElement).closest<HTMLElement>(".menu-item[data-i]");
   if (!el) return;
   hideMenu();
-  menuItems[Number(el.dataset.i)]?.action();
+  const [top, sub] = el.dataset.i!.split(".").map(Number);
+  const item = menuItems[top];
+  (sub === undefined ? item : item?.children?.[sub])?.action?.();
 });
 menuEl.addEventListener("contextmenu", (ev) => ev.preventDefault());
 document.addEventListener("mousedown", (ev) => {
@@ -944,6 +1422,10 @@ function typeAhead(char: string): void {
 
 document.addEventListener("keydown", (ev) => {
   const mod = ev.metaKey || ev.ctrlKey;
+  if (!settingsEl.hidden) {
+    if (ev.key === "Escape") closeSettings();
+    return;
+  }
   if (ev.target instanceof HTMLInputElement) {
     if (mod && ev.key === "a") {
       ev.preventDefault();
@@ -953,6 +1435,7 @@ document.addEventListener("keydown", (ev) => {
   }
   if (ev.key === "Escape") {
     hideMenu();
+    endDrag();
     return;
   }
   const pane = panes[active];
@@ -971,6 +1454,8 @@ document.addEventListener("keydown", (ev) => {
   else if (mod && key === "f") filterInput.focus();
   else if (mod && key === "r") void reloadAll();
   else if (mod && key === "d") toggleDual();
+  else if (mod && key === "p") togglePreview();
+  else if (mod && key === ",") openSettings();
   else if (key === "Delete" || (mod && key === "Backspace")) void trashSelection();
   else if (key === "Backspace" || (ev.altKey && key === "ArrowLeft") || (mod && key === "[")) goHistory(pane, -1);
   else if ((ev.altKey && key === "ArrowRight") || (mod && key === "]")) goHistory(pane, 1);
@@ -981,8 +1466,8 @@ document.addEventListener("keydown", (ev) => {
   else if (key === "F6") void toOtherPane(true);
   else if (key === "Tab") {
     if (dual) setActive(1 - active);
-  } else if (key === "ArrowDown") moveCursor(pane, pane.selected.size ? pane.cursor + 1 : 0, ev.shiftKey);
-  else if (key === "ArrowUp") moveCursor(pane, pane.selected.size ? pane.cursor - 1 : 0, ev.shiftKey);
+  } else if (key === "ArrowDown") moveCursor(pane, pane.selected.size ? pane.cursor + 1 : pane.cursor, ev.shiftKey);
+  else if (key === "ArrowUp") moveCursor(pane, pane.selected.size ? pane.cursor - 1 : pane.cursor, ev.shiftKey);
   else if (key === "PageDown") moveCursor(pane, pane.cursor + page, ev.shiftKey);
   else if (key === "PageUp") moveCursor(pane, pane.cursor - page, ev.shiftKey);
   else if (key === "Home") moveCursor(pane, 0, ev.shiftKey);
@@ -1006,6 +1491,8 @@ async function init(): Promise<void> {
   let firstDrive = true;
   treeRoots = places.map((p) => {
     const node = makeNode(p.name, p.path, p.kind, 0);
+    // Volumes keep their own name; the other places send a key to translate.
+    if (p.kind !== "volume") node.labelKey = `place.${p.name}` as Key;
     if (p.kind === "drive" && firstDrive) {
       node.gapBefore = true;
       firstDrive = false;
@@ -1013,17 +1500,35 @@ async function init(): Promise<void> {
     return node;
   });
 
-  let saved: { dual?: boolean; showHidden?: boolean; paths?: string[] } = {};
+  let saved: { dual?: boolean; showHidden?: boolean; preview?: boolean; sizes?: typeof sizes; lang?: string; paths?: string[] } =
+    {};
   try {
     saved = JSON.parse(localStorage.getItem("jc-state") ?? "{}");
   } catch {
     // Corrupt saved state: start fresh.
   }
+  setLang(saved.lang);
   dual = saved.dual === true;
   showHidden = saved.showHidden === true;
   document.body.classList.toggle("dual", dual);
+  preview = saved.preview === true;
+  document.body.classList.toggle("preview", preview);
+
+  if (saved.sizes && typeof saved.sizes === "object") {
+    for (const key of ["tree", "preview", "split"] as const) {
+      const value = saved.sizes[key];
+      if (typeof value === "number" && Number.isFinite(value)) sizes[key] = value;
+    }
+  }
+  applySizes();
 
   panes.push(createPane(0), createPane(1));
+  const divider = document.createElement("div");
+  divider.className = "splitter dual-only";
+  divider.dataset.split = "split";
+  divider.dataset.i18nTitle = "splitterTitle";
+  panes[0].root.after(divider);
+  applyLanguage();
   panes[0].root.classList.add("active");
   for (const pane of panes) {
     const wanted = saved.paths?.[pane.index];

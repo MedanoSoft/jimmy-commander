@@ -1,8 +1,10 @@
 use serde::Serialize;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::UNIX_EPOCH;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::menu::{MenuBuilder, SubmenuBuilder};
 
 #[derive(Serialize)]
@@ -52,7 +54,7 @@ fn is_hidden(name: &str, link_meta: &fs::Metadata) -> bool {
 fn file_name(path: &Path) -> Result<String, String> {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| format!("{}: ruta sin nombre", path.display()))
+        .ok_or_else(|| format!("{}: path has no name", path.display()))
 }
 
 /// First free path in `dir` for `name`. When taken, appends `tag` and then a
@@ -119,7 +121,7 @@ fn check_not_inside(src: &Path, dest_dir: &Path) -> Result<(), String> {
     let dest_real = fs::canonicalize(dest_dir).map_err(ctx(dest_dir))?;
     if dest_real.starts_with(&src_real) {
         return Err(format!(
-            "No se puede colocar «{}» dentro de sí misma",
+            "Cannot put “{}” inside itself",
             src.display()
         ));
     }
@@ -163,44 +165,92 @@ async fn list_dir(path: String) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
+#[derive(Serialize)]
+struct TreeDir {
+    name: String,
+    path: String,
+    has_children: bool,
+}
+
+/// Whether `entry` shows up as a folder in the tree: a real folder or a link to
+/// one, not an app bundle, and not hidden unless hidden items are shown.
+fn is_tree_dir(entry: &fs::DirEntry, show_hidden: bool) -> bool {
+    // The directory entry already knows plain files: skip them without a stat call.
+    if entry.file_type().map(|t| t.is_file()).unwrap_or(true) {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy().into_owned();
+    if name.ends_with(".app") {
+        return false;
+    }
+    let path = entry.path();
+    let Ok(link_meta) = fs::symlink_metadata(&path) else {
+        return false;
+    };
+    if !show_hidden && is_hidden(&name, &link_meta) {
+        return false;
+    }
+    if link_meta.file_type().is_symlink() {
+        fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false)
+    } else {
+        link_meta.is_dir()
+    }
+}
+
+/// Subfolders of `path` for the tree, each flagged with whether it has subfolders
+/// of its own (so the tree only offers to expand folders that have something inside).
+#[tauri::command]
+async fn list_subdirs(path: String, show_hidden: bool) -> Result<Vec<TreeDir>, String> {
+    let dir = Path::new(&path);
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).map_err(ctx(dir))?.flatten() {
+        if !is_tree_dir(&entry, show_hidden) {
+            continue;
+        }
+        let child = entry.path();
+        let has_children = fs::read_dir(&child)
+            .map(|items| items.flatten().any(|item| is_tree_dir(&item, show_hidden)))
+            .unwrap_or(false);
+        out.push(TreeDir {
+            name: entry.file_name().to_string_lossy().into_owned(),
+            path: child.to_string_lossy().into_owned(),
+            has_children,
+        });
+    }
+    Ok(out)
+}
+
+/// Sidebar roots. For built-in places `name` is a key the interface translates;
+/// for volumes (`kind == "volume"`) it is the volume's own name.
 #[tauri::command]
 async fn places() -> Vec<Place> {
     let mut out = Vec::new();
+    let mut add = |name: &str, path: &Path, kind: &'static str| {
+        out.push(Place {
+            name: name.into(),
+            path: path.to_string_lossy().into_owned(),
+            kind,
+        });
+    };
     if let Ok(home) = std::env::var("HOME") {
         let home = PathBuf::from(home);
-        out.push(Place {
-            name: "Inicio".into(),
-            path: home.to_string_lossy().into_owned(),
-            kind: "home",
-        });
-        for (label, folder) in [
-            ("Escritorio", "Desktop"),
-            ("Documentos", "Documents"),
-            ("Descargas", "Downloads"),
-            ("Imágenes", "Pictures"),
+        add("home", &home, "home");
+        for (key, folder) in [
+            ("desktop", "Desktop"),
+            ("documents", "Documents"),
+            ("downloads", "Downloads"),
+            ("pictures", "Pictures"),
         ] {
             let p = home.join(folder);
             if p.is_dir() {
-                out.push(Place {
-                    name: label.into(),
-                    path: p.to_string_lossy().into_owned(),
-                    kind: "folder",
-                });
+                add(key, &p, "folder");
             }
         }
     }
     if Path::new("/Applications").is_dir() {
-        out.push(Place {
-            name: "Aplicaciones".into(),
-            path: "/Applications".into(),
-            kind: "folder",
-        });
+        add("applications", Path::new("/Applications"), "folder");
     }
-    out.push(Place {
-        name: "Este Mac".into(),
-        path: "/".into(),
-        kind: "drive",
-    });
+    add("computer", Path::new("/"), "drive");
     if let Ok(volumes) = fs::read_dir("/Volumes") {
         for vol in volumes.flatten() {
             let p = vol.path();
@@ -212,11 +262,7 @@ async fn places() -> Vec<Place> {
             if is_link || name.starts_with('.') || !p.is_dir() {
                 continue;
             }
-            out.push(Place {
-                name,
-                path: p.to_string_lossy().into_owned(),
-                kind: "drive",
-            });
+            add(&name, &p, "volume");
         }
     }
     out
@@ -235,7 +281,7 @@ async fn rename_item(path: String, new_name: String) -> Result<String, String> {
     let src = Path::new(&path);
     let new_name = new_name.trim();
     if new_name.is_empty() || new_name.contains('/') || new_name == "." || new_name == ".." {
-        return Err("Nombre no válido".into());
+        return Err("Invalid name".into());
     }
     let old_name = file_name(src)?;
     if old_name == new_name {
@@ -243,19 +289,27 @@ async fn rename_item(path: String, new_name: String) -> Result<String, String> {
     }
     let parent = src
         .parent()
-        .ok_or_else(|| format!("{}: sin carpeta contenedora", src.display()))?;
+        .ok_or_else(|| format!("{}: no parent folder", src.display()))?;
     let target = parent.join(new_name);
     // On a case-insensitive volume a case-only rename "exists" as the same file.
     let case_only = old_name.to_lowercase() == new_name.to_lowercase();
     if exists(&target) && !case_only {
-        return Err(format!("Ya existe un elemento llamado «{new_name}»"));
+        return Err(format!("An item named “{new_name}” already exists"));
     }
     fs::rename(src, &target).map_err(ctx(src))?;
     Ok(target.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
-async fn copy_items(sources: Vec<String>, dest_dir: String) -> Result<Vec<String>, String> {
+async fn copy_items(
+    sources: Vec<String>,
+    dest_dir: String,
+    suffix: String,
+) -> Result<Vec<String>, String> {
+    // `suffix` is the localized " copy" tag added when the name is already taken.
+    if suffix.contains('/') {
+        return Err("Invalid name".into());
+    }
     let dest_dir = Path::new(&dest_dir);
     let mut created = Vec::new();
     for source in &sources {
@@ -263,7 +317,7 @@ async fn copy_items(sources: Vec<String>, dest_dir: String) -> Result<Vec<String
         check_not_inside(src, dest_dir)?;
         let name = file_name(src)?;
         let split_ext = !fs::symlink_metadata(src).map_err(ctx(src))?.is_dir();
-        let target = unique_path(dest_dir, &name, split_ext, " copia");
+        let target = unique_path(dest_dir, &name, split_ext, &suffix);
         copy_recursive(src, &target)?;
         created.push(target.to_string_lossy().into_owned());
     }
@@ -284,7 +338,7 @@ async fn move_items(sources: Vec<String>, dest_dir: String) -> Result<Vec<String
         check_not_inside(src, dest_dir)?;
         if exists(&target) {
             return Err(format!(
-                "Ya existe «{}» en el destino; no se sobrescribió",
+                "“{}” already exists in the destination; nothing was overwritten",
                 target.display()
             ));
         }
@@ -314,18 +368,36 @@ async fn trash_items(paths: Vec<String>) -> Result<(), String> {
     }
     context
         .delete_all(&paths)
-        .map_err(|err| format!("No se pudo mover a la papelera: {err}"))
+        .map_err(|err| format!("Could not move to the Trash: {err}"))?;
+    play_trash_sound();
+    Ok(())
+}
+
+/// Plays the sound Finder makes when moving something to the Trash, without waiting for it.
+fn play_trash_sound() {
+    const SOUND: &str = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/dock/drag to trash.aif";
+    let spawned = Command::new("/usr/bin/afplay")
+        .arg(SOUND)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    // A missing sound file or player is not worth reporting; reap the child when it ends.
+    if let Ok(mut child) = spawned {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 fn run_open(args: &[&str]) -> Result<(), String> {
     let status = Command::new("/usr/bin/open")
         .args(args)
         .status()
-        .map_err(|err| format!("No se pudo abrir: {err}"))?;
+        .map_err(|err| format!("Could not open: {err}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err("No se pudo abrir el elemento".into())
+        Err("Could not open the item".into())
     }
 }
 
@@ -344,10 +416,248 @@ async fn reveal_in_finder(path: String) -> Result<(), String> {
     run_open(&["-R", &path])
 }
 
+/// Archive name without its extension (`a.tar.gz` -> `a`); mirrors `archiveStem` in the interface.
+fn archive_stem(name: &str) -> &str {
+    let lower = name.to_ascii_lowercase();
+    for ext in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    match name.rfind('.') {
+        Some(i) if i > 0 => &name[..i],
+        _ => name,
+    }
+}
+
+/// Unpacks `src` into the existing, empty folder `dir`.
+fn extract_into(src: &Path, dir: &Path) -> Result<(), String> {
+    let name = file_name(src)?;
+    let lower = name.to_ascii_lowercase();
+    let gz = lower.ends_with(".gz") && !lower.ends_with(".tar.gz");
+    let bz2 = lower.ends_with(".bz2") && !lower.ends_with(".tar.bz2");
+    let output = if gz || bz2 {
+        // A single compressed file, not an archive: decompress it to one file.
+        let target = dir.join(archive_stem(&name));
+        let file = fs::File::create(&target).map_err(ctx(&target))?;
+        Command::new(if gz { "/usr/bin/gzip" } else { "/usr/bin/bzip2" })
+            .arg("-dc")
+            .arg(src)
+            .stdout(file)
+            .output()
+    } else {
+        // bsdtar reads zip, tar (gz/bz2/xz/zst), 7z, rar, iso and cpio, and refuses
+        // entries that would land outside `dir` (absolute paths, "..").
+        Command::new("/usr/bin/tar")
+            .arg("-xf")
+            .arg(src)
+            .arg("-C")
+            .arg(dir)
+            .output()
+    }
+    .map_err(|err| format!("{}: {err}", src.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = stderr.lines().rev().find(|l| !l.trim().is_empty());
+    Err(format!("{name}: {}", reason.unwrap_or("could not extract")))
+}
+
+/// Extracts an archive next to itself: into a new folder named after it, or
+/// ("here") straight into its folder. Never overwrites: taken names get a number.
+#[tauri::command]
+async fn extract_archive(path: String, into_folder: bool) -> Result<Vec<String>, String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let src = Path::new(&path);
+    let parent = src
+        .parent()
+        .ok_or_else(|| format!("{}: no parent folder", src.display()))?;
+    let name = file_name(src)?;
+
+    if into_folder {
+        let target = unique_path(parent, archive_stem(&name), false, "");
+        fs::create_dir(&target).map_err(ctx(&target))?;
+        if let Err(err) = extract_into(src, &target) {
+            let _ = fs::remove_dir_all(&target); // only what this call just created
+            return Err(err);
+        }
+        return Ok(vec![target.to_string_lossy().into_owned()]);
+    }
+
+    // "Here": unpack into a private folder first, then move each top-level item
+    // out, so nothing already in the folder can be overwritten.
+    let work = parent.join(format!(
+        ".jc-extract-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&work).map_err(ctx(&work))?;
+    let result = extract_into(src, &work).and_then(|()| {
+        let mut made = Vec::new();
+        for item in fs::read_dir(&work).map_err(ctx(&work))? {
+            let item = item.map_err(ctx(&work))?;
+            let item_name = item.file_name().to_string_lossy().into_owned();
+            let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
+            let target = unique_path(parent, &item_name, !is_dir, "");
+            fs::rename(item.path(), &target).map_err(ctx(&target))?;
+            made.push(target.to_string_lossy().into_owned());
+        }
+        Ok(made)
+    });
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+#[derive(Serialize)]
+struct ArchiveListing {
+    entries: Vec<String>,
+    /// The archive holds more than was listed (size cap or time limit hit).
+    truncated: bool,
+}
+
+/// Names of the items inside an archive, for the preview pane. Folders end in "/".
+#[tauri::command]
+async fn list_archive(path: String) -> Result<ArchiveListing, String> {
+    const MAX_ENTRIES: usize = 2000;
+    const MAX_BYTES: u64 = 512 * 1024;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let src = Path::new(&path);
+    let name = file_name(src)?;
+    let lower = name.to_ascii_lowercase();
+    if (lower.ends_with(".gz") && !lower.ends_with(".tar.gz"))
+        || (lower.ends_with(".bz2") && !lower.ends_with(".tar.bz2"))
+    {
+        // A single compressed file: its content is one file named after it.
+        return Ok(ArchiveListing {
+            entries: vec![archive_stem(&name).to_owned()],
+            truncated: false,
+        });
+    }
+
+    // The listing goes to a file so a time limit can apply without blocking on a pipe.
+    let root = preview_cache();
+    fs::create_dir_all(&root).map_err(ctx(&root))?;
+    let out_path = root.join(format!("listing-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let out = fs::File::create(&out_path).map_err(ctx(&out_path))?;
+    let mut child = Command::new("/usr/bin/tar")
+        .arg("-tf")
+        .arg(src)
+        .stdout(out)
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("{name}: {err}"))?;
+    // Listing a big compressed tar means reading all of it: stop after a while
+    // and show what was found so far.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let finished_ok = loop {
+        match child.try_wait().map_err(|err| err.to_string())? {
+            Some(status) => break Some(status.success()),
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            None => std::thread::sleep(Duration::from_millis(30)),
+        }
+    };
+    let mut buf = Vec::new();
+    let read = fs::File::open(&out_path).and_then(|f| f.take(MAX_BYTES).read_to_end(&mut buf));
+    let _ = fs::remove_file(&out_path);
+    read.map_err(ctx(&out_path))?;
+    if finished_ok == Some(false) && buf.is_empty() {
+        return Err(format!("{name}: could not read the archive"));
+    }
+
+    let mut truncated = finished_ok.is_none() || buf.len() as u64 == MAX_BYTES;
+    let text = String::from_utf8_lossy(&buf);
+    let mut entries: Vec<String> = text
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if truncated && !text.ends_with('\n') {
+        entries.pop(); // the last line was cut mid-name
+    }
+    if entries.len() > MAX_ENTRIES {
+        entries.truncate(MAX_ENTRIES);
+        truncated = true;
+    }
+    Ok(ArchiveListing { entries, truncated })
+}
+
+/// First part of a text file, or `None` when the file does not look like text.
+#[tauri::command]
+async fn preview_text(path: String) -> Result<Option<String>, String> {
+    const LIMIT: u64 = 64 * 1024;
+    let src = Path::new(&path);
+    let mut buf = Vec::new();
+    fs::File::open(src)
+        .map_err(ctx(src))?
+        .take(LIMIT)
+        .read_to_end(&mut buf)
+        .map_err(ctx(src))?;
+    if buf.contains(&0) {
+        return Ok(None);
+    }
+    match std::str::from_utf8(&buf) {
+        Ok(text) => Ok(Some(text.to_owned())),
+        // Only a character cut in half by the size limit: keep what is whole.
+        Err(err) if err.error_len().is_none() => {
+            Ok(Some(String::from_utf8_lossy(&buf[..err.valid_up_to()]).into_owned()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn preview_cache() -> PathBuf {
+    std::env::temp_dir().join("jimmy-commander-preview")
+}
+
+/// Renders a Quick Look thumbnail (PDF, Office, apps…) and returns the PNG's path.
+#[tauri::command]
+async fn quicklook_thumbnail(path: String) -> Result<String, String> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let root = preview_cache();
+    // Keep the previous thumbnail (it may still be on screen); drop older ones.
+    if n >= 2 {
+        let _ = fs::remove_dir_all(root.join((n - 2).to_string()));
+    }
+    let out = root.join(n.to_string());
+    fs::create_dir_all(&out).map_err(ctx(&out))?;
+    let src = Path::new(&path);
+    let mut child = Command::new("/usr/bin/qlmanage")
+        .args(["-t", "-s", "1024", "-o"])
+        .arg(&out)
+        .arg(src)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("Quick Look: {err}"))?;
+    // qlmanage never returns for some items (app bundles, for one): give up after a while.
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while child.try_wait().map_err(|err| err.to_string())?.is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("No preview".into());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let png = out.join(format!("{}.png", file_name(src)?));
+    if png.is_file() {
+        Ok(png.to_string_lossy().into_owned())
+    } else {
+        Err("No preview".into())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
+            let _ = fs::remove_dir_all(preview_cache());
             // No "Select All" item on purpose: Cmd+A must reach the page to select files.
             let app_menu = SubmenuBuilder::new(app, "Jimmy Commander")
                 .about(None)
@@ -358,7 +668,7 @@ pub fn run() {
                 .separator()
                 .quit()
                 .build()?;
-            let edit_menu = SubmenuBuilder::new(app, "Edición")
+            let edit_menu = SubmenuBuilder::new(app, "Edit")
                 .undo()
                 .redo()
                 .separator()
@@ -366,7 +676,7 @@ pub fn run() {
                 .copy()
                 .paste()
                 .build()?;
-            let window_menu = SubmenuBuilder::new(app, "Ventana")
+            let window_menu = SubmenuBuilder::new(app, "Window")
                 .minimize()
                 .fullscreen()
                 .separator()
@@ -380,6 +690,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             list_dir,
+            list_subdirs,
             places,
             create_dir,
             rename_item,
@@ -388,10 +699,14 @@ pub fn run() {
             trash_items,
             open_path,
             open_in_terminal,
-            reveal_in_finder
+            reveal_in_finder,
+            preview_text,
+            extract_archive,
+            list_archive,
+            quicklook_thumbnail
         ])
         .run(tauri::generate_context!())
-        .expect("error al iniciar Jimmy Commander");
+        .expect("failed to start Jimmy Commander");
 }
 
 #[cfg(test)]
@@ -406,6 +721,10 @@ mod tests {
         dir
     }
 
+    async fn copy_test(sources: Vec<String>, dest: String) -> Result<Vec<String>, String> {
+        copy_items(sources, dest, " copy".into()).await
+    }
+
     fn s(path: &Path) -> String {
         path.to_string_lossy().into_owned()
     }
@@ -414,10 +733,10 @@ mod tests {
     fn copy_keeps_both_when_name_is_taken() {
         let dir = scratch("copy");
         fs::write(dir.join("a.txt"), "uno").unwrap();
-        let made = block_on(copy_items(vec![s(&dir.join("a.txt"))], s(&dir))).unwrap();
-        assert_eq!(made, vec![s(&dir.join("a copia.txt"))]);
-        let made = block_on(copy_items(vec![s(&dir.join("a.txt"))], s(&dir))).unwrap();
-        assert_eq!(made, vec![s(&dir.join("a copia 2.txt"))]);
+        let made = block_on(copy_test(vec![s(&dir.join("a.txt"))], s(&dir))).unwrap();
+        assert_eq!(made, vec![s(&dir.join("a copy.txt"))]);
+        let made = block_on(copy_test(vec![s(&dir.join("a.txt"))], s(&dir))).unwrap();
+        assert_eq!(made, vec![s(&dir.join("a copy 2.txt"))]);
         assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "uno");
         fs::remove_dir_all(dir).unwrap();
     }
@@ -428,9 +747,9 @@ mod tests {
         fs::create_dir_all(dir.join("src/deep")).unwrap();
         fs::write(dir.join("src/deep/f.txt"), "x").unwrap();
         fs::create_dir(dir.join("dst")).unwrap();
-        block_on(copy_items(vec![s(&dir.join("src"))], s(&dir.join("dst")))).unwrap();
+        block_on(copy_test(vec![s(&dir.join("src"))], s(&dir.join("dst")))).unwrap();
         assert_eq!(fs::read_to_string(dir.join("dst/src/deep/f.txt")).unwrap(), "x");
-        let err = block_on(copy_items(vec![s(&dir.join("src"))], s(&dir.join("src/deep"))));
+        let err = block_on(copy_test(vec![s(&dir.join("src"))], s(&dir.join("src/deep"))));
         assert!(err.is_err());
         let err = block_on(move_items(vec![s(&dir.join("src"))], s(&dir.join("src/deep"))));
         assert!(err.is_err());
@@ -464,9 +783,97 @@ mod tests {
         assert!(block_on(rename_item(first.clone(), "a/b".into())).is_err());
         let renamed = block_on(rename_item(first, "Fotos".into())).unwrap();
         assert_eq!(renamed, s(&dir.join("Fotos")));
+        fs::create_dir(dir.join("Fotos/2026")).unwrap();
+        fs::create_dir(dir.join("Nueva carpeta 2/.oculta")).unwrap();
+        fs::write(dir.join("Nueva carpeta 2/f.txt"), "x").unwrap();
+        let mut tree = block_on(list_subdirs(s(&dir), false)).unwrap();
+        tree.sort_by(|a, b| a.name.cmp(&b.name));
+        let flags: Vec<_> = tree.iter().map(|d| (d.name.as_str(), d.has_children)).collect();
+        assert_eq!(flags, vec![("Fotos", true), ("Nueva carpeta 2", false)]);
+        let shown = block_on(list_subdirs(s(&dir), true)).unwrap();
+        assert!(shown.iter().all(|d| d.has_children));
         let listed = block_on(list_dir(s(&dir))).unwrap();
         assert_eq!(listed.len(), 2);
         assert!(listed.iter().all(|e| e.is_dir && !e.hidden));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preview_text_tells_text_from_binary() {
+        let dir = scratch("preview");
+        fs::write(dir.join("t.txt"), "hola ñ").unwrap();
+        fs::write(dir.join("b.bin"), [0u8, 159, 146, 150]).unwrap();
+        fs::write(dir.join("latin1.txt"), [b'a', 0xF1, b'o']).unwrap();
+        let text = block_on(preview_text(s(&dir.join("t.txt")))).unwrap();
+        assert_eq!(text.as_deref(), Some("hola ñ"));
+        assert_eq!(block_on(preview_text(s(&dir.join("b.bin")))).unwrap(), None);
+        assert_eq!(block_on(preview_text(s(&dir.join("latin1.txt")))).unwrap(), None);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quicklook_gives_up_instead_of_hanging() {
+        let started = Instant::now();
+        let _ = block_on(quicklook_thumbnail("/System/Applications/Calculator.app".into()));
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let dir = scratch("ql");
+        fs::write(dir.join("nota.rtf"), r"{\rtf1 hola}").unwrap();
+        let png = block_on(quicklook_thumbnail(s(&dir.join("nota.rtf")))).unwrap();
+        assert!(Path::new(&png).is_file());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extract_here_and_into_folder_without_overwriting() {
+        let dir = scratch("extract");
+        fs::create_dir_all(dir.join("src/sub")).unwrap();
+        fs::write(dir.join("src/a.txt"), "zip-a").unwrap();
+        fs::write(dir.join("src/sub/b.txt"), "zip-b").unwrap();
+        let run = |tool: &str, args: &[&str]| {
+            let ok = Command::new(tool).args(args).current_dir(dir.join("src")).output().unwrap();
+            assert!(ok.status.success(), "{tool} failed");
+        };
+        run("/usr/bin/zip", &["-qr", "../pack.zip", "a.txt", "sub"]);
+        run("/usr/bin/tar", &["-czf", "../pack.tar.gz", "a.txt", "sub"]);
+        fs::write(dir.join("note.txt"), "solo").unwrap();
+        run("/usr/bin/gzip", &["-k", "../note.txt"]);
+        fs::remove_dir_all(dir.join("src")).unwrap();
+
+        // An existing file with the same name as one in the archive must survive.
+        fs::write(dir.join("a.txt"), "mine").unwrap();
+        let made = block_on(extract_archive(s(&dir.join("pack.zip")), false)).unwrap();
+        assert_eq!(made.len(), 2);
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "mine");
+        assert_eq!(fs::read_to_string(dir.join("a 2.txt")).unwrap(), "zip-a");
+        assert_eq!(fs::read_to_string(dir.join("sub/b.txt")).unwrap(), "zip-b");
+
+        let made = block_on(extract_archive(s(&dir.join("pack.tar.gz")), true)).unwrap();
+        assert_eq!(made, vec![s(&dir.join("pack"))]);
+        assert_eq!(fs::read_to_string(dir.join("pack/sub/b.txt")).unwrap(), "zip-b");
+        let made = block_on(extract_archive(s(&dir.join("pack.zip")), true)).unwrap();
+        assert_eq!(made, vec![s(&dir.join("pack 2"))]);
+
+        let made = block_on(extract_archive(s(&dir.join("note.txt.gz")), false)).unwrap();
+        assert_eq!(made, vec![s(&dir.join("note 2.txt"))]);
+        assert_eq!(fs::read_to_string(dir.join("note 2.txt")).unwrap(), "solo");
+
+        let listing = block_on(list_archive(s(&dir.join("pack.zip")))).unwrap();
+        assert!(!listing.truncated);
+        assert!(listing.entries.contains(&"a.txt".to_string()));
+        assert!(listing.entries.contains(&"sub/b.txt".to_string()));
+        let listing = block_on(list_archive(s(&dir.join("note.txt.gz")))).unwrap();
+        assert_eq!(listing.entries, vec!["note.txt".to_string()]);
+        fs::write(dir.join("broken.zip"), "not a zip").unwrap();
+        assert!(block_on(list_archive(s(&dir.join("broken.zip")))).is_err());
+        fs::remove_file(dir.join("broken.zip")).unwrap();
+
+        // A file that is not an archive fails and leaves nothing behind.
+        fs::write(dir.join("fake.zip"), "not a zip").unwrap();
+        assert!(block_on(extract_archive(s(&dir.join("fake.zip")), true)).is_err());
+        assert!(block_on(extract_archive(s(&dir.join("fake.zip")), false)).is_err());
+        assert!(!dir.join("fake").exists());
+        let leftovers = fs::read_dir(&dir).unwrap().flatten();
+        assert!(!leftovers.map(|e| e.file_name()).any(|n| n.to_string_lossy().starts_with(".jc-extract")));
         fs::remove_dir_all(dir).unwrap();
     }
 }
