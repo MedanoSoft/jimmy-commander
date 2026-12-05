@@ -847,36 +847,91 @@ const QUICKLOOK_FIRST = new Set(
 );
 
 interface ArchiveNode {
+  /** Path as the archive names it, without a trailing slash. */
+  path: string;
   isDir: boolean;
   children: Map<string, ArchiveNode>;
 }
 
 /** Turns an archive's flat path list into an indented tree, folders first. */
-function archiveTree(paths: string[], base: Entry): { html: string; total: number } {
-  const root: ArchiveNode = { isDir: true, children: new Map() };
+function archiveTree(paths: string[], base: Entry): { html: string; order: string[] } {
+  const root: ArchiveNode = { path: "", isDir: true, children: new Map() };
   for (const path of paths) {
+    const prefix = path.startsWith("./") ? "./" : ""; // kept: tar matches members by exact name
     const parts = path.split("/").filter((part) => part && part !== ".");
     let node = root;
     parts.forEach((part, i) => {
       // Anything with something below it is a folder, even if the archive never lists it.
       const isDir = i < parts.length - 1 || path.endsWith("/");
       let child = node.children.get(part);
-      if (!child) node.children.set(part, (child = { isDir, children: new Map() }));
-      else if (isDir) child.isDir = true;
+      if (!child) {
+        child = { path: prefix + parts.slice(0, i + 1).join("/"), isDir, children: new Map() };
+        node.children.set(part, child);
+      } else if (isDir) child.isDir = true;
       node = child;
     });
   }
-  let total = 0;
+  const order: string[] = [];
   const emit = (node: ArchiveNode, depth: number): string =>
     [...node.children]
       .sort(([an, a], [bn, b]) => Number(b.isDir) - Number(a.isDir) || collator.compare(an, bn))
       .map(([name, child]) => {
-        total++;
+        order.push(child.path);
         const icon = iconFor({ ...base, name, is_dir: child.isDir });
-        return `<div class="arc-row" style="padding-left:${4 + depth * 16}px">${icon}<span>${esc(name)}</span></div>${emit(child, depth + 1)}`;
+        return `<div class="arc-row" data-path="${esc(child.path)}" style="padding-left:${4 + depth * 16}px">${icon}<span>${esc(name)}</span></div>${emit(child, depth + 1)}`;
       })
       .join("");
-  return { html: emit(root, 0), total };
+  return { html: emit(root, 0), order };
+}
+
+/** The archive shown in the preview pane and which of its items are selected. */
+let arc: { archive: string; order: string[]; selected: Set<string>; anchor: number } | null = null;
+let arcPress: { x: number; y: number; collapseTo: string | null } | null = null;
+
+function paintArc(): void {
+  previewEl.querySelectorAll<HTMLElement>(".arc-row").forEach((row) => {
+    row.classList.toggle("selected", arc?.selected.has(row.dataset.path!) ?? false);
+  });
+}
+
+previewEl.addEventListener("mousedown", (ev) => {
+  const row = (ev.target as HTMLElement).closest<HTMLElement>(".arc-row");
+  if (!arc || !row || ev.button !== 0 || ev.ctrlKey) return;
+  ev.preventDefault();
+  const path = row.dataset.path!;
+  const i = arc.order.indexOf(path);
+  if (ev.shiftKey) {
+    const [lo, hi] = arc.anchor < i ? [arc.anchor, i] : [i, arc.anchor];
+    arc.selected = new Set(arc.order.slice(lo, hi + 1));
+  } else if (ev.metaKey) {
+    if (!arc.selected.delete(path)) arc.selected.add(path);
+    arc.anchor = i;
+  } else {
+    // As in the file list: a press on a selected row may start a drag of all of them.
+    const keep = arc.selected.has(path);
+    if (!keep) arc.selected = new Set([path]);
+    arc.anchor = i;
+    arcPress = { x: ev.clientX, y: ev.clientY, collapseTo: keep ? path : null };
+  }
+  paintArc();
+});
+
+/** Extracts the chosen items of an archive into `destDir` (a drop from the preview pane). */
+async function extractEntries(archive: string, entries: string[], destDir: string): Promise<void> {
+  // A folder already brings its contents: drop items picked inside a picked folder.
+  const picked = entries.filter((e) => !entries.some((dir) => e !== dir && e.startsWith(`${dir}/`)));
+  toast(t("extracting"), false, true);
+  let created: string[] | undefined;
+  let failure: unknown = null;
+  try {
+    created = await invoke<string[]>("extract_entries", { path: archive, entries: picked, destDir });
+  } catch (err) {
+    failure = err;
+  }
+  await reloadAll(panes[active].path === destDir ? created : undefined);
+  await refreshTree();
+  if (failure !== null) fail(failure);
+  else toast(count(picked.length, "extractedItems1", "extractedItemsN"));
 }
 
 let previewKey = "";
@@ -906,6 +961,7 @@ async function renderPreview(): Promise<void> {
   if (key === previewKey) return;
   previewKey = key;
   const token = ++previewToken;
+  arc = null;
   if (!entry) {
     const message = selection.length
       ? t("previewSelected", { n: selection.length })
@@ -929,9 +985,15 @@ async function renderPreview(): Promise<void> {
       const listing = await invoke<{ entries: string[]; truncated: boolean }>("list_archive", {
         path: entry.path,
       });
-      const { html: rows, total: n } = archiveTree(listing.entries, entry);
+      const tree = archiveTree(listing.entries, entry);
+      const n = tree.order.length;
       const head = listing.truncated ? t("archiveFirst", { n }) : count(n, "item1", "itemN");
-      show(`<div class="arc"><div class="arc-head">${esc(head)}</div><div class="arc-list">${rows}</div></div>`);
+      show(
+        `<div class="arc"><div class="arc-head">${esc(head)} · ${esc(t("archiveHint"))}</div><div class="arc-list">${tree.html}</div></div>`,
+      );
+      if (token === previewToken) {
+        arc = { archive: entry.path, order: tree.order, selected: new Set(), anchor: 0 };
+      }
     } catch {
       // Unreadable archive (damaged, encrypted names): the icon and details stay.
     }
@@ -1039,7 +1101,14 @@ interface DropTarget {
 }
 
 let press: { pane: Pane; x: number; y: number; collapseTo: number | null } | null = null;
-let drag: { paths: string[]; ghost: HTMLElement; target: string | null; copy: boolean } | null = null;
+let drag: {
+  paths: string[];
+  ghost: HTMLElement;
+  target: string | null;
+  copy: boolean;
+  /** Set when the items come from an archive's preview: `paths` are names inside it. */
+  archive: string | null;
+} | null = null;
 let highlighted: HTMLElement | null = null;
 
 function setDropHighlight(el: HTMLElement | null): void {
@@ -1091,8 +1160,14 @@ function updateDrag(ev: MouseEvent): void {
   drag.ghost.style.top = `${ev.clientY + 16}px`;
   autoScroll(ev.clientX, ev.clientY);
   const what = drag.paths.length === 1 ? baseName(drag.paths[0]) : count(drag.paths.length, "item1", "itemN");
-  const target = dropTargetAt(ev.clientX, ev.clientY, drag.paths);
+  const target = dropTargetAt(ev.clientX, ev.clientY, drag.archive ? [] : drag.paths);
   drag.target = null;
+  if (target && drag.archive) {
+    drag.target = target.path;
+    setDropHighlight(target.el);
+    drag.ghost.textContent = t("dragExtract", { what, dest: baseName(target.path) });
+    return;
+  }
   if (target) {
     // Like Explorer: move within a volume, copy across volumes; Option forces a copy.
     drag.copy = ev.altKey || volumeOf(target.path) !== volumeOf(drag.paths[0]);
@@ -1111,6 +1186,7 @@ function updateDrag(ev: MouseEvent): void {
 
 function endDrag(): void {
   press = null;
+  arcPress = null;
   if (!drag) return;
   drag.ghost.remove();
   drag = null;
@@ -1119,28 +1195,34 @@ function endDrag(): void {
 }
 
 document.addEventListener("mousemove", (ev) => {
-  if (!press) return;
+  const origin = press ?? arcPress;
+  if (!origin) return;
   if (!drag) {
-    if (Math.hypot(ev.clientX - press.x, ev.clientY - press.y) < 6) return;
-    const paths = selectedEntries(press.pane).map((e) => e.path);
+    if (Math.hypot(ev.clientX - origin.x, ev.clientY - origin.y) < 6) return;
+    const archive = !press && arc ? arc.archive : null;
+    const chosen = arc?.selected ?? new Set<string>();
+    const paths = press
+      ? selectedEntries(press.pane).map((e) => e.path)
+      : (arc?.order.filter((path) => chosen.has(path)) ?? []);
     if (!paths.length || renaming) {
       press = null;
+      arcPress = null;
       return;
     }
     const ghost = document.createElement("div");
     ghost.id = "drag-ghost";
     document.body.append(ghost);
     document.body.classList.add("dragging");
-    drag = { paths, ghost, target: null, copy: false };
+    drag = { paths, ghost, target: null, copy: archive !== null, archive };
   }
   updateDrag(ev);
 });
 
 document.addEventListener("mouseup", () => {
   if (drag) {
-    const { paths, target, copy } = drag;
+    const { paths, target, copy, archive } = drag;
     endDrag();
-    if (target) void transfer(paths, target, !copy);
+    if (target) void (archive ? extractEntries(archive, paths, target) : transfer(paths, target, !copy));
     return;
   }
   if (press && press.collapseTo !== null) {
@@ -1151,7 +1233,12 @@ document.addEventListener("mouseup", () => {
       paint(pane);
     }
   }
+  if (arc && arcPress?.collapseTo) {
+    arc.selected = new Set([arcPress.collapseTo]);
+    paintArc();
+  }
   press = null;
+  arcPress = null;
 });
 
 window.addEventListener("blur", endDrag);

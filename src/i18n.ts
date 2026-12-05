@@ -77,6 +77,10 @@ const en = {
   previewSelected: "{n} items selected",
   previewNone: "Select a file to preview.",
   archiveFirst: "First {n} items (the archive has more)",
+  archiveHint: "drag items to a folder to extract them",
+  dragExtract: "Extract {what} to “{dest}”",
+  extractedItems1: "1 item extracted",
+  extractedItemsN: "{n} items extracted",
 
   // drag and drop
   dragMove: "Move {what} to “{dest}”",
@@ -183,6 +187,10 @@ const es: Record<Key, string> = {
   previewSelected: "{n} elementos seleccionados",
   previewNone: "Selecciona un archivo para obtener una vista previa.",
   archiveFirst: "Primeros {n} elementos (el archivo tiene más)",
+  archiveHint: "arrastra elementos a una carpeta para extraerlos",
+  dragExtract: "Extraer {what} en «{dest}»",
+  extractedItems1: "1 elemento extraído",
+  extractedItemsN: "{n} elementos extraídos",
 
   dragMove: "Mover {what} a «{dest}»",
   dragCopy: "Copiar {what} a «{dest}»",

@@ -802,3 +802,15 @@ body.resizing #preview {
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+
+.arc-row {
+  border-radius: 4px;
+}
+
+.arc-row:hover {
+  background: var(--hover);
+}
+
+.arc-row.selected {
+  background: var(--sel);
+}

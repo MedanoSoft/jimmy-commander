@@ -430,8 +430,9 @@ fn archive_stem(name: &str) -> &str {
     }
 }
 
-/// Unpacks `src` into the existing, empty folder `dir`.
-fn extract_into(src: &Path, dir: &Path) -> Result<(), String> {
+/// Unpacks `src` into the existing, empty folder `dir`: everything, or only
+/// `members` (paths as the archive lists them; a folder brings its contents).
+fn extract_into(src: &Path, dir: &Path, members: &[String]) -> Result<(), String> {
     let name = file_name(src)?;
     let lower = name.to_ascii_lowercase();
     let gz = lower.ends_with(".gz") && !lower.ends_with(".tar.gz");
@@ -453,6 +454,16 @@ fn extract_into(src: &Path, dir: &Path) -> Result<(), String> {
             .arg(src)
             .arg("-C")
             .arg(dir)
+            // bsdtar reads member names as glob patterns: escape so "a [1].txt" means itself.
+            .args(members.iter().map(|m| {
+                m.chars().fold(String::new(), |mut out, c| {
+                    if matches!(c, '\\' | '*' | '?' | '[') {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                    out
+                })
+            }))
             .output()
     }
     .map_err(|err| format!("{}: {err}", src.display()))?;
@@ -478,7 +489,7 @@ async fn extract_archive(path: String, into_folder: bool) -> Result<Vec<String>,
     if into_folder {
         let target = unique_path(parent, archive_stem(&name), false, "");
         fs::create_dir(&target).map_err(ctx(&target))?;
-        if let Err(err) = extract_into(src, &target) {
+        if let Err(err) = extract_into(src, &target, &[]) {
             let _ = fs::remove_dir_all(&target); // only what this call just created
             return Err(err);
         }
@@ -493,7 +504,7 @@ async fn extract_archive(path: String, into_folder: bool) -> Result<Vec<String>,
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&work).map_err(ctx(&work))?;
-    let result = extract_into(src, &work).and_then(|()| {
+    let result = extract_into(src, &work, &[]).and_then(|()| {
         let mut made = Vec::new();
         for item in fs::read_dir(&work).map_err(ctx(&work))? {
             let item = item.map_err(ctx(&work))?;
@@ -501,6 +512,56 @@ async fn extract_archive(path: String, into_folder: bool) -> Result<Vec<String>,
             let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let target = unique_path(parent, &item_name, !is_dir, "");
             fs::rename(item.path(), &target).map_err(ctx(&target))?;
+            made.push(target.to_string_lossy().into_owned());
+        }
+        Ok(made)
+    });
+    let _ = fs::remove_dir_all(&work);
+    result
+}
+
+/// Extracts only the chosen items of an archive into `dest_dir`, each under its
+/// own name (not its path inside the archive). Never overwrites.
+#[tauri::command]
+async fn extract_entries(
+    path: String,
+    entries: Vec<String>,
+    dest_dir: String,
+) -> Result<Vec<String>, String> {
+    use std::path::Component;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let src = Path::new(&path);
+    let dest = Path::new(&dest_dir);
+    for entry in &entries {
+        // Only plain relative paths: nothing that could reach outside the work folder
+        // or be read by tar as an option.
+        let plain = !entry.is_empty()
+            && !entry.starts_with('-')
+            && Path::new(entry)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        if !plain {
+            return Err(format!("{entry}: unsupported name in archive"));
+        }
+    }
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let work = dest.join(format!(
+        ".jc-pick-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir(&work).map_err(ctx(&work))?;
+    let result = extract_into(src, &work, &entries).and_then(|()| {
+        let mut made = Vec::new();
+        for entry in &entries {
+            let from = work.join(entry);
+            let Ok(meta) = fs::symlink_metadata(&from) else {
+                return Err(format!("{entry}: not found in the archive"));
+            };
+            let target = unique_path(dest, &file_name(&from)?, !meta.is_dir(), "");
+            fs::rename(&from, &target).map_err(ctx(&target))?;
             made.push(target.to_string_lossy().into_owned());
         }
         Ok(made)
@@ -702,6 +763,7 @@ pub fn run() {
             reveal_in_finder,
             preview_text,
             extract_archive,
+            extract_entries,
             list_archive,
             quicklook_thumbnail
         ])
@@ -874,6 +936,48 @@ mod tests {
         assert!(!dir.join("fake").exists());
         let leftovers = fs::read_dir(&dir).unwrap().flatten();
         assert!(!leftovers.map(|e| e.file_name()).any(|n| n.to_string_lossy().starts_with(".jc-extract")));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn extract_only_the_chosen_entries() {
+        let dir = scratch("pick");
+        fs::create_dir_all(dir.join("src/sub/deep")).unwrap();
+        fs::write(dir.join("src/a.txt"), "a").unwrap();
+        fs::write(dir.join("src/sub/b.txt"), "b").unwrap();
+        fs::write(dir.join("src/sub/deep/c [1].txt"), "c").unwrap();
+        // -D: no folder entries, so "sub" exists only as a prefix of other names.
+        let zipped = Command::new("/usr/bin/zip")
+            .args(["-qrD", "../pack.zip", "a.txt", "sub"])
+            .current_dir(dir.join("src"))
+            .output()
+            .unwrap();
+        assert!(zipped.status.success());
+        fs::remove_dir_all(dir.join("src")).unwrap();
+        let zip = s(&dir.join("pack.zip"));
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let pick = |entries: &[&str]| {
+            block_on(extract_entries(
+                zip.clone(),
+                entries.iter().map(|e| e.to_string()).collect(),
+                s(&out),
+            ))
+        };
+
+        assert_eq!(pick(&["sub"]).unwrap(), vec![s(&out.join("sub"))]);
+        assert_eq!(fs::read_to_string(out.join("sub/deep/c [1].txt")).unwrap(), "c");
+        assert!(!out.join("a.txt").exists());
+
+        let made = pick(&["sub/deep/c [1].txt", "a.txt"]).unwrap();
+        assert_eq!(made, vec![s(&out.join("c [1].txt")), s(&out.join("a.txt"))]);
+        assert_eq!(pick(&["a.txt"]).unwrap(), vec![s(&out.join("a 2.txt"))]);
+
+        assert!(pick(&["../a.txt"]).is_err());
+        assert!(pick(&["/etc/hosts"]).is_err());
+        assert!(pick(&["missing.txt"]).is_err());
+        let leftovers = fs::read_dir(&out).unwrap().flatten();
+        assert!(!leftovers.map(|e| e.file_name()).any(|n| n.to_string_lossy().starts_with(".jc-")));
         fs::remove_dir_all(dir).unwrap();
     }
 }
