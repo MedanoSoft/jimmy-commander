@@ -170,7 +170,7 @@ function fail(err: unknown): void {
 function saveState(): void {
   localStorage.setItem(
     "jc-state",
-    JSON.stringify({ lang: getLang(), theme, dual, showHidden, preview, sizes, paths: panes.map((p) => p.path) }),
+    JSON.stringify({ lang: getLang(), theme, columns: columnLayouts, dual, showHidden, preview, sizes, paths: panes.map((p) => p.path) }),
   );
 }
 
@@ -202,7 +202,34 @@ function createPane(index: number): Pane {
     rowsEl: root.querySelector(".rows")!,
   };
 
+  pane.colsEl.addEventListener("mousedown", (ev) => {
+    const handle = (ev.target as HTMLElement).closest<HTMLElement>(".col-resize");
+    if (!handle || ev.button !== 0) return;
+    ev.preventDefault();
+    columnDrag = {
+      key: handle.dataset.col as SortKey,
+      startX: ev.clientX,
+      startWidth: handle.parentElement!.offsetWidth,
+    };
+    document.body.classList.add("resizing");
+  });
+
+  pane.colsEl.addEventListener("dblclick", (ev) => {
+    const handle = (ev.target as HTMLElement).closest<HTMLElement>(".col-resize");
+    if (!handle) return;
+    delete columnLayout().widths[handle.dataset.col as SortKey]; // back to the default width
+    applyColumns();
+    saveState();
+  });
+
+  pane.colsEl.addEventListener("contextmenu", (ev) => {
+    ev.preventDefault();
+    showMenu(ev.clientX, ev.clientY, columnsMenu());
+  });
+
   pane.colsEl.addEventListener("click", (ev) => {
+    // The click that ends a column resize must not also sort.
+    if ((ev.target as HTMLElement).closest(".col-resize") || performance.now() - columnDragEndedAt < 250) return;
     const key = (ev.target as HTMLElement).closest<HTMLElement>("[data-sort]")?.dataset.sort;
     if (!key) return;
     if (pane.sortKey === key) pane.sortAsc = !pane.sortAsc;
@@ -298,19 +325,58 @@ function computeView(pane: Pane): void {
   pane.cursor = Math.max(0, Math.min(pane.cursor, pane.view.length - 1));
 }
 
-const COLUMNS: [SortKey, Key, string][] = [
-  ["name", "colName", ""],
-  ["modified", "colModified", ""],
-  ["type", "colType", "col-type"],
-  ["size", "colSize", ""],
+const COLUMNS: [SortKey, Key][] = [
+  ["name", "colName"],
+  ["modified", "colModified"],
+  ["type", "colType"],
+  ["size", "colSize"],
 ];
 
+interface ColumnLayout {
+  /** Widths in px the user set by dragging; a missing key means the default. */
+  widths: Partial<Record<SortKey, number>>;
+  hidden: Partial<Record<SortKey, boolean>>;
+}
+
+/** Single-pane and dual-pane mode each remember their own columns: dual has less room. */
+const columnDefaults = (): { single: ColumnLayout; dual: ColumnLayout } => ({
+  single: { widths: {}, hidden: {} },
+  dual: { widths: { modified: 130, size: 80 }, hidden: { type: true } },
+});
+let columnLayouts = columnDefaults();
+const DEFAULT_WIDTH: Record<SortKey, number | null> = { name: null, modified: 140, type: 150, size: 90 };
+const MIN_COLUMN = 60;
+
+function columnLayout(): ColumnLayout {
+  return dual ? columnLayouts.dual : columnLayouts.single;
+}
+
+function visibleColumns(): [SortKey, Key][] {
+  const { hidden } = columnLayout();
+  return COLUMNS.filter(([key]) => key === "name" || !hidden[key]);
+}
+
+/** Pushes the column widths to CSS; header and rows share the same grid. */
+function applyColumns(): void {
+  const { widths } = columnLayout();
+  const template = visibleColumns().map(([key]) => {
+    const width = widths[key] ?? DEFAULT_WIDTH[key];
+    // Until it is given a width, Name takes whatever room the other columns leave.
+    return width === null ? "minmax(120px, 1fr)" : `${width}px`;
+  });
+  panesEl.style.setProperty("--cols", template.join(" "));
+}
+
 function renderPane(pane: Pane): void {
+  const columns = visibleColumns();
   pane.pathEl.innerHTML = `<bdi>${esc(pane.path)}</bdi>`;
-  pane.colsEl.innerHTML = COLUMNS.map(([key, label, cls]) => {
-    const mark = pane.sortKey === key ? `<span class="sort-mark">${pane.sortAsc ? "▲" : "▼"}</span>` : "";
-    return `<div data-sort="${key}" class="${cls}">${t(label)}${mark}</div>`;
-  }).join("");
+  pane.colsEl.title = t("columnsHint");
+  pane.colsEl.innerHTML = columns
+    .map(([key, label]) => {
+      const mark = pane.sortKey === key ? `<span class="sort-mark">${pane.sortAsc ? "▲" : "▼"}</span>` : "";
+      return `<div data-sort="${key}"><span class="col-label">${t(label)}</span>${mark}<span class="col-resize" data-col="${key}"></span></div>`;
+    })
+    .join("");
 
   if (pane.view.length === 0) {
     const why = pane.filter ? t("emptyFilter") : t("emptyFolder");
@@ -318,9 +384,13 @@ function renderPane(pane: Pane): void {
   } else {
     pane.rowsEl.innerHTML = pane.view
       .map((e, i) => {
-        const date = e.modified ? dateFmt.format(e.modified) : "";
-        const size = e.is_dir ? "" : formatSize(e.size);
-        return `<div class="row${e.hidden ? " is-hidden" : ""}" data-i="${i}"><div class="cell-name">${iconFor(e)}<span class="name">${esc(e.name)}</span></div><div class="cell-muted">${date}</div><div class="cell-muted col-type">${esc(typeLabel(e))}</div><div class="cell-muted cell-size">${size}</div></div>`;
+        const cells: Record<SortKey, () => string> = {
+          name: () => `<div class="cell-name">${iconFor(e)}<span class="name">${esc(e.name)}</span></div>`,
+          modified: () => `<div class="cell-muted">${e.modified ? dateFmt.format(e.modified) : ""}</div>`,
+          type: () => `<div class="cell-muted">${esc(typeLabel(e))}</div>`,
+          size: () => `<div class="cell-muted cell-size">${e.is_dir ? "" : formatSize(e.size)}</div>`,
+        };
+        return `<div class="row${e.hidden ? " is-hidden" : ""}" data-i="${i}">${columns.map(([key]) => cells[key]()).join("")}</div>`;
       })
       .join("");
   }
@@ -791,6 +861,8 @@ async function openSelection(): Promise<void> {
 function toggleDual(): void {
   dual = !dual;
   document.body.classList.toggle("dual", dual);
+  applyColumns(); // each mode has its own column layout
+  panes.forEach(renderPane);
   if (!dual) setActive(0);
   if (dual && preview) togglePreview(); // the two layouts take turns
   saveState();
@@ -1362,6 +1434,59 @@ onAppearanceChange(() => {
   updateChrome();
 });
 
+// ---------- columns ----------
+
+let columnDrag: { key: SortKey; startX: number; startWidth: number } | null = null;
+let columnDragEndedAt = 0;
+
+document.addEventListener("mousemove", (ev) => {
+  if (!columnDrag) return;
+  const width = Math.round(columnDrag.startWidth + ev.clientX - columnDrag.startX);
+  columnLayout().widths[columnDrag.key] = Math.max(MIN_COLUMN, width);
+  applyColumns();
+});
+
+function endColumnDrag(): void {
+  if (!columnDrag) return;
+  columnDrag = null;
+  columnDragEndedAt = performance.now();
+  document.body.classList.remove("resizing");
+  saveState();
+}
+document.addEventListener("mouseup", endColumnDrag);
+window.addEventListener("blur", endColumnDrag);
+
+function refreshColumns(): void {
+  applyColumns();
+  panes.forEach(renderPane);
+  saveState();
+}
+
+/** Header right-click menu: which columns show, and a reset. */
+function columnsMenu(): (MenuItem | null)[] {
+  const layout = columnLayout();
+  const toggles = COLUMNS.filter(([key]) => key !== "name").map(([key, label]): MenuItem => ({
+    label: `${layout.hidden[key] ? "\u2003" : "✓"} ${t(label)}`,
+    action: () => {
+      layout.hidden[key] = !layout.hidden[key];
+      refreshColumns();
+    },
+  }));
+  return [
+    ...toggles,
+    null,
+    {
+      label: t("resetColumns"),
+      action: () => {
+        const defaults = columnDefaults();
+        if (dual) columnLayouts.dual = defaults.dual;
+        else columnLayouts.single = defaults.single;
+        refreshColumns();
+      },
+    },
+  ];
+}
+
 // ---------- context menu ----------
 
 function shellAction(command: string, path: string): () => void {
@@ -1634,7 +1759,7 @@ async function init(): Promise<void> {
     return node;
   });
 
-  let saved: { dual?: boolean; showHidden?: boolean; preview?: boolean; sizes?: typeof sizes; lang?: string; theme?: string; paths?: string[] } =
+  let saved: { dual?: boolean; showHidden?: boolean; preview?: boolean; sizes?: typeof sizes; lang?: string; theme?: string; columns?: unknown; paths?: string[] } =
     {};
   try {
     saved = JSON.parse(localStorage.getItem("jc-state") ?? "{}");
@@ -1656,6 +1781,21 @@ async function init(): Promise<void> {
     }
   }
   applySizes();
+
+  // Saved column layouts: keep only well-formed widths and flags.
+  const savedColumns = saved.columns as Partial<Record<"single" | "dual", Partial<ColumnLayout>>> | undefined;
+  for (const mode of ["single", "dual"] as const) {
+    const from = savedColumns?.[mode];
+    if (!from || typeof from !== "object") continue;
+    const layout: ColumnLayout = { widths: {}, hidden: {} };
+    for (const [key] of COLUMNS) {
+      const width = from.widths?.[key];
+      if (typeof width === "number" && Number.isFinite(width)) layout.widths[key] = Math.max(MIN_COLUMN, width);
+      if (key !== "name" && from.hidden?.[key] === true) layout.hidden[key] = true;
+    }
+    columnLayouts[mode] = layout;
+  }
+  applyColumns();
 
   panes.push(createPane(0), createPane(1));
   const divider = document.createElement("div");

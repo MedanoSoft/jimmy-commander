@@ -14,6 +14,7 @@ Built with [Tauri 2](https://tauri.app): the file operations are written in Rust
 - **Archives**: extract from the context menu (here, or into a folder named after the archive), or drag individual items out of an archive's preview. Supports zip, tar (gz, bz2, xz, zst), 7z, rar, iso, cpio, and single `.gz` / `.bz2` files.
 - **Tree follows the list**: navigating in a pane expands the tree to that folder.
 - **Resizable panels**: drag the dividers; double-click one to reset it.
+- **Columns**: drag a header edge to resize a column, and right-click the header to show or hide Date modified, Type and Size. Single-pane and dual-pane mode each keep their own layout.
 - **Appearance themes**: Windows, macOS and Ubuntu, each in light and dark.
 - **Languages**: English (default) and Spanish.
 - **Context menu**: open, open in Terminal, show in Finder, copy path, and the file operations.
