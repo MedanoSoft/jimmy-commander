@@ -13,6 +13,7 @@
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.13.0",
+    "material-icon-theme": "^5.41.0",
     "typescript": "^7.0.2",
     "vite": "^8.4.1"
   }

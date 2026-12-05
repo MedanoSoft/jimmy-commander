@@ -616,7 +616,7 @@ body.preview #preview {
   cursor: text;
 }
 
-.preview-icon svg {
+.preview-icon .icon {
   width: 96px;
   height: 96px;
 }
@@ -813,4 +813,17 @@ body.resizing #preview {
 
 .arc-row.selected {
   background: var(--sel);
+}
+
+/* File-type icons are images: keep them out of the way of clicks and drags. */
+img.icon {
+  width: 18px;
+  height: 18px;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+.preview-icon img.icon {
+  width: 96px;
+  height: 96px;
 }

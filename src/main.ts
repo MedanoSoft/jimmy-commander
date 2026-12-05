@@ -1,5 +1,6 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { fileIconUrl, onAppearanceChange } from "./icons";
 import { count, getLang, setLang, t, type Key, type Lang } from "./i18n";
 
 interface Entry {
@@ -142,23 +143,13 @@ const DRIVE_ICON =
 const HOME_ICON =
   '<svg class="icon" viewBox="0 0 16 16"><path d="M2 7.5 8 2.5l6 5V13a.8.8 0 0 1-.8.8H9.8V10H6.2v3.8H2.8A.8.8 0 0 1 2 13z" fill="#3b8fe0"/></svg>';
 
-const FILE_COLORS: Record<string, string> = {};
-for (const [color, exts] of [
-  ["#2f9e62", "png jpg jpeg gif webp svg heic bmp tiff ico"],
-  ["#8a5cd6", "mp3 wav flac aac m4a mp4 mov mkv avi webm"],
-  ["#d1453b", "pdf"],
-  ["#b7791f", "zip gz tar rar 7z dmg pkg iso"],
-  ["#2b7fd9", "rs ts tsx js jsx json html css py go c h cpp java rb php sh toml yaml yml md sql"],
-  ["#1f8f5f", "xls xlsx csv numbers"],
-  ["#2f6fd0", "doc docx pages rtf txt"],
-] as const) {
-  for (const ext of exts.split(" ")) FILE_COLORS[ext] = color;
-}
+const APP_ICON =
+  '<svg class="icon" viewBox="0 0 16 16"><rect x="1.5" y="1.5" width="13" height="13" rx="3.2" fill="#3b8fe0"/><path d="M5 11.2 8 4.6l3 6.6M6.1 9h3.8" fill="none" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 function iconFor(e: Entry): string {
   if (isFolder(e)) return FOLDER_ICON;
-  const color = isPackage(e) ? "#d6569b" : (FILE_COLORS[extOf(e)] ?? "#8a8a8a");
-  return `<svg class="icon" viewBox="0 0 16 16"><path d="M3.5 1.5h6l3 3v10h-9z" fill="var(--file-bg)" stroke="${color}"/><path d="M9.5 1.5v3h3" fill="none" stroke="${color}"/><rect x="5.2" y="9.6" width="5.6" height="2.4" rx=".6" fill="${color}"/></svg>`;
+  if (isPackage(e)) return APP_ICON;
+  return `<img class="icon" src="${esc(fileIconUrl(e.name))}" alt="" draggable="false" />`;
 }
 
 let toastTimer = 0;
@@ -1349,6 +1340,13 @@ langSelect.addEventListener("change", () => changeLanguage(langSelect.value as L
 $("#settings-close").addEventListener("click", closeSettings);
 settingsEl.addEventListener("mousedown", (ev) => {
   if (ev.target === settingsEl) closeSettings();
+});
+
+// Some file icons have a separate variant for light backgrounds.
+onAppearanceChange(() => {
+  panes.forEach(renderPane);
+  previewKey = "";
+  updateChrome();
 });
 
 // ---------- context menu ----------
