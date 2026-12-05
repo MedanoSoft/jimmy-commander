@@ -11,6 +11,12 @@
   --sel-inactive: #e6e6e6;
   --file-bg: #ffffff;
   --shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  /* Softer highlight for the tree, toggled buttons and drop targets. */
+  --sel-soft: var(--sel);
+  --folder-back: #e8a923;
+  --folder-front: #fbd768;
+  --row-radius: 4px;
+  --font: system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -48,7 +54,7 @@ body {
 body {
   background: var(--bg);
   color: var(--text);
-  font: 13px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif;
+  font: 13px/1.3 var(--font);
   user-select: none;
   -webkit-user-select: none;
   cursor: default;
@@ -202,7 +208,7 @@ input {
 }
 
 #commands button.on {
-  background: var(--sel);
+  background: var(--sel-soft);
 }
 
 #commands .sep {
@@ -240,7 +246,7 @@ main {
   align-items: center;
   height: 26px;
   padding-right: 8px;
-  border-radius: 4px;
+  border-radius: var(--row-radius);
   white-space: nowrap;
 }
 
@@ -249,7 +255,7 @@ main {
 }
 
 .tree-row.current {
-  background: var(--sel);
+  background: var(--sel-soft);
 }
 
 .twisty {
@@ -381,7 +387,7 @@ body.dual .col-type {
 
 .row {
   height: 26px;
-  border-radius: 4px;
+  border-radius: var(--row-radius);
 }
 
 .row > div {
@@ -529,7 +535,7 @@ body.dual .col-type {
 
 /* Drag and drop */
 .drop-target {
-  background: var(--sel) !important;
+  background: var(--sel-soft) !important;
   box-shadow: inset 0 0 0 2px var(--accent);
 }
 
@@ -812,7 +818,7 @@ body.resizing #preview {
 }
 
 .arc-row.selected {
-  background: var(--sel);
+  background: var(--sel-soft);
 }
 
 /* File-type icons are images: keep them out of the way of clicks and drags. */
@@ -826,4 +832,93 @@ img.icon {
 .preview-icon img.icon {
   width: 96px;
   height: 96px;
+}
+
+/* ---------- Appearance themes ----------
+   The default variables above are the Windows look. Each theme below only
+   overrides variables, once for light and once for dark. */
+
+html[data-theme="mac"] {
+  --bg: #ececec;
+  --surface: #ffffff;
+  --border: #d6d6d6;
+  --text: #262626;
+  --muted: #7f7f7f;
+  --hover: #e3e3e3;
+  --accent: #0a7aff;
+  --sel: #0a64dc;
+  --sel-text: #ffffff;
+  --sel-muted: rgba(255, 255, 255, 0.82);
+  --sel-inactive: #dcdcdc;
+  --sel-soft: #d4d4d4;
+  --stripe: rgba(0, 0, 0, 0.035);
+  --folder-back: #3a9be3;
+  --folder-front: #6fc3f8;
+  --row-radius: 5px;
+  --font: -apple-system, "SF Pro Text", "Helvetica Neue", sans-serif;
+}
+
+html[data-theme="ubuntu"] {
+  --bg: #f0f0f0;
+  --surface: #fafafa;
+  --border: #d2d2d2;
+  --text: #3d3d3d;
+  --muted: #747474;
+  --hover: #e6e6e6;
+  --accent: #e95420;
+  --sel: #f7cdbd;
+  --sel-inactive: #e2e2e2;
+  --sel-soft: #dedede;
+  --folder-back: #c44a1c;
+  --folder-front: #f0875a;
+  --row-radius: 8px;
+  --font: "Ubuntu", "Cantarell", system-ui, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  html[data-theme="mac"] {
+    --bg: #2a2a2c;
+    --surface: #1e1e1e;
+    --border: #3a3a3c;
+    --text: #dfdfdf;
+    --muted: #98989d;
+    --hover: #39393b;
+    --accent: #0a84ff;
+    --sel: #0058d0;
+    --sel-inactive: #464646;
+    --sel-soft: #4a4a4c;
+    --stripe: rgba(255, 255, 255, 0.04);
+    --file-bg: #2a2a2a;
+  }
+
+  html[data-theme="ubuntu"] {
+    --bg: #2c2c2c;
+    --surface: #1d1d1d;
+    --border: #414141;
+    --text: #f2f2f2;
+    --muted: #a8a8a8;
+    --hover: #383838;
+    --sel: #6e3520;
+    --sel-inactive: #3d3d3d;
+    --sel-soft: #474747;
+    --file-bg: #2a2a2a;
+  }
+}
+
+/* Themes with a strong selection colour switch the text on it to stay readable. */
+.pane.active .row.selected {
+  color: var(--sel-text, inherit);
+}
+
+.pane.active .row.selected .cell-muted {
+  color: var(--sel-muted, var(--muted));
+}
+
+/* Finder-style striped rows; :where keeps this below hover and selection. */
+.row:where(:nth-child(even)) {
+  background: var(--stripe, transparent);
+}
+
+.field + .field {
+  margin-top: 12px;
 }

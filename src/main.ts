@@ -84,6 +84,8 @@ let active = 0;
 let dual = false;
 let showHidden = false;
 let preview = false;
+/** Appearance theme: "windows" (default), "mac" or "ubuntu". */
+let theme = "windows";
 /** Panel sizes set by dragging the dividers; a missing key means the stylesheet default. */
 let sizes: { tree?: number; preview?: number; split?: number } = {};
 let home = "/";
@@ -137,7 +139,7 @@ function formatSize(bytes: number): string {
 }
 
 const FOLDER_ICON =
-  '<svg class="icon" viewBox="0 0 16 16"><path d="M1.5 3.5a1 1 0 0 1 1-1h3.6l1.4 1.5h6a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="#e8a923"/><path d="M1.5 6h13v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="#fbd768"/></svg>';
+  '<svg class="icon" viewBox="0 0 16 16"><path d="M1.5 3.5a1 1 0 0 1 1-1h3.6l1.4 1.5h6a1 1 0 0 1 1 1v7.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" style="fill:var(--folder-back)"/><path d="M1.5 6h13v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" style="fill:var(--folder-front)"/></svg>';
 const DRIVE_ICON =
   '<svg class="icon" viewBox="0 0 16 16"><rect x="1.5" y="5" width="13" height="6.5" rx="1.5" fill="#8a94a3"/><circle cx="12" cy="8.25" r="1" fill="#7fe08a"/></svg>';
 const HOME_ICON =
@@ -168,7 +170,7 @@ function fail(err: unknown): void {
 function saveState(): void {
   localStorage.setItem(
     "jc-state",
-    JSON.stringify({ lang: getLang(), dual, showHidden, preview, sizes, paths: panes.map((p) => p.path) }),
+    JSON.stringify({ lang: getLang(), theme, dual, showHidden, preview, sizes, paths: panes.map((p) => p.path) }),
   );
 }
 
@@ -1291,6 +1293,7 @@ async function extractSelection(intoFolder: boolean): Promise<void> {
 
 const settingsEl = $("#settings");
 const langSelect = $<HTMLSelectElement>("#lang");
+const themeSelect = $<HTMLSelectElement>("#theme");
 
 /** Fills every static label, tooltip and placeholder from the current language. */
 function applyLanguage(): void {
@@ -1324,9 +1327,15 @@ function changeLanguage(lang: Lang): void {
   saveState();
 }
 
+function applyTheme(value: string | undefined): void {
+  theme = value === "mac" || value === "ubuntu" ? value : "windows";
+  document.documentElement.dataset.theme = theme;
+}
+
 function openSettings(): void {
   hideMenu();
   langSelect.value = getLang();
+  themeSelect.value = theme;
   settingsEl.hidden = false;
   langSelect.focus();
 }
@@ -1337,6 +1346,10 @@ function closeSettings(): void {
 }
 
 langSelect.addEventListener("change", () => changeLanguage(langSelect.value as Lang));
+themeSelect.addEventListener("change", () => {
+  applyTheme(themeSelect.value);
+  saveState();
+});
 $("#settings-close").addEventListener("click", closeSettings);
 settingsEl.addEventListener("mousedown", (ev) => {
   if (ev.target === settingsEl) closeSettings();
@@ -1621,7 +1634,7 @@ async function init(): Promise<void> {
     return node;
   });
 
-  let saved: { dual?: boolean; showHidden?: boolean; preview?: boolean; sizes?: typeof sizes; lang?: string; paths?: string[] } =
+  let saved: { dual?: boolean; showHidden?: boolean; preview?: boolean; sizes?: typeof sizes; lang?: string; theme?: string; paths?: string[] } =
     {};
   try {
     saved = JSON.parse(localStorage.getItem("jc-state") ?? "{}");
@@ -1629,6 +1642,7 @@ async function init(): Promise<void> {
     // Corrupt saved state: start fresh.
   }
   setLang(saved.lang);
+  applyTheme(saved.theme);
   dual = saved.dual === true;
   showHidden = saved.showHidden === true;
   document.body.classList.toggle("dual", dual);

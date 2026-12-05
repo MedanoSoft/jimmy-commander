@@ -110,6 +110,7 @@ const en = {
   // settings
   settingsHeading: "Settings",
   language: "Language",
+  appearance: "Appearance",
   close: "Close",
 };
 
@@ -216,6 +217,7 @@ const es: Record<Key, string> = {
 
   settingsHeading: "Ajustes",
   language: "Idioma",
+  appearance: "Apariencia",
   close: "Cerrar",
 };
 
