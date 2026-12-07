@@ -4,22 +4,63 @@ A file manager that works like Windows Explorer, with an optional dual-pane mode
 
 Built with [Tauri 2](https://tauri.app): the file operations are written in Rust and the interface in TypeScript, with no UI framework.
 
-## Download
+## Install
 
-Installers for each version are on the [Releases page](https://github.com/MedanoSoft/jimmy-commander/releases):
+### One command
+
+**macOS and Linux**, from a terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/MedanoSoft/jimmy-commander/main/install.sh | sh
+```
+
+**Windows**, from PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/MedanoSoft/jimmy-commander/main/install.ps1 | iex
+```
+
+What the command does:
+
+| System | Result |
+|---|---|
+| macOS | Picks the Apple Silicon or Intel build, copies the app to `/Applications`, clears the macOS quarantine flag and opens it |
+| Debian, Ubuntu | Installs the `.deb` with `apt-get` (asks for your password) |
+| Fedora, RHEL | Installs the `.rpm` with `dnf` (asks for your password) |
+| Other Linux | Puts the AppImage in `~/.local/bin/jimmy-commander` |
+| Windows | Runs the installer silently; the app appears in the Start menu |
+
+Run the same command again to update to the latest version.
+
+### Manual download
+
+Installers for each version are on the [Releases page](https://github.com/MedanoSoft/jimmy-commander/releases/latest):
 
 | System | File |
 |---|---|
-| macOS, Apple Silicon | `Jimmy.Commander_<version>_aarch64.dmg` |
+| macOS, Apple Silicon (M1 and later) | `Jimmy.Commander_<version>_aarch64.dmg` |
 | macOS, Intel | `Jimmy.Commander_<version>_x64.dmg` |
-| Windows | `Jimmy.Commander_<version>_x64-setup.exe` (or the `.msi`) |
-| Linux | `.deb`, `.rpm` or `.AppImage` |
+| Windows | `Jimmy.Commander_<version>_x64-setup.exe`, or `Jimmy.Commander_<version>_x64_en-US.msi` |
+| Debian, Ubuntu | `Jimmy.Commander_<version>_amd64.deb` |
+| Fedora, RHEL | `Jimmy.Commander-<version>-1.x86_64.rpm` |
+| Other Linux | `Jimmy.Commander_<version>_amd64.AppImage` (make it executable with `chmod +x`) |
 
-The installers are not signed with a paid developer certificate, so each system asks for confirmation the first time:
+The installers are not signed with a paid developer certificate, so a manual download asks for confirmation the first time:
 
-- **macOS**: open the app once, then go to System Settings → Privacy & Security and choose "Open Anyway". Or remove the quarantine flag from Terminal: `xattr -dr com.apple.quarantine "/Applications/Jimmy Commander.app"`.
+- **macOS**: open the `.dmg` and drag the app to Applications. Open it once, then go to System Settings → Privacy & Security and choose "Open Anyway". Or remove the quarantine flag from Terminal: `xattr -dr com.apple.quarantine "/Applications/Jimmy Commander.app"`.
 - **Windows**: on the SmartScreen notice choose "More info" → "Run anyway".
-- **Linux**: archives other than tar need `bsdtar` (package `libarchive-tools` on Debian and Ubuntu, `bsdtar` on Fedora); the `.deb` and `.rpm` install it for you.
+
+### System requirements
+
+- **macOS** 11 or later.
+- **Windows** 10 or 11, 64-bit. The installer downloads Microsoft's WebView2 runtime if it is missing.
+- **Linux** x86_64 with WebKitGTK 4.1 (Ubuntu 22.04 or later, Fedora 36 or later). Archives other than tar need `bsdtar` (package `libarchive-tools` on Debian and Ubuntu, `bsdtar` on Fedora); the `.deb` and `.rpm` install it for you.
+
+### Uninstall
+
+- **macOS**: move `/Applications/Jimmy Commander.app` to the Trash.
+- **Windows**: Settings → Apps → Installed apps → Jimmy Commander → Uninstall.
+- **Linux**: `sudo apt remove jimmy-commander`, `sudo dnf remove jimmy-commander`, or delete `~/.local/bin/jimmy-commander`.
 
 ## Features
 
@@ -37,6 +78,8 @@ The installers are not signed with a paid developer certificate, so each system 
 - **Context menu**: open, open in a terminal, show in Finder / File Explorer, copy path, and the file operations.
 
 Nothing is ever overwritten: copying or extracting onto an existing name creates a numbered or "copy" name instead, and moving onto an existing name is refused. Delete sends items to the Trash (the Recycle Bin on Windows).
+
+Settings (⌘, or the gear button) hold the language and the appearance theme. They, the panel sizes, the column layout and the last folders are remembered per computer.
 
 ## Keyboard shortcuts
 
@@ -66,15 +109,15 @@ Typing letters jumps to the first item whose name starts with them.
 
 Dual pane and the preview pane take turns: turning one on turns the other off.
 
-## Requirements
+## Building from source
 
-To build from source:
+You need:
 
 - [Rust](https://rustup.rs) 1.92 or newer
 - Node.js 22 and [pnpm](https://pnpm.io)
 - The [Tauri prerequisites](https://tauri.app/start/prerequisites/) for your system (Xcode Command Line Tools on macOS, the C++ build tools and WebView2 on Windows, WebKitGTK on Linux)
 
-## Development
+### Development
 
 ```sh
 pnpm install
@@ -83,7 +126,7 @@ pnpm tauri dev
 
 `pnpm tauri dev` starts the app with live reload for the interface.
 
-## Build and install
+### Build
 
 ```sh
 pnpm tauri build
@@ -104,7 +147,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-The version number comes from `src-tauri/tauri.conf.json`; keep `package.json` and `src-tauri/Cargo.toml` in step with it.
+The version number comes from `src-tauri/tauri.conf.json`; keep `package.json` and `src-tauri/Cargo.toml` in step with it. Review the draft on GitHub and publish it; the install commands above always fetch the latest published release.
 
 ## Tests
 
@@ -127,6 +170,7 @@ cargo test
 | `src-tauri/src/lib.rs` | Rust commands for all file operations, and their tests |
 | `src-tauri/icons/` | App icon; `source.png` is the artwork the sizes are generated from |
 | `.github/workflows/release.yml` | Builds the installers for every system |
+| `install.sh`, `install.ps1` | The one-command installers |
 
 ## Known limits
 
@@ -138,7 +182,13 @@ cargo test
 - Password-protected archives cannot be extracted.
 - Error messages from the backend are in English only.
 
+## Contributing
+
+Issues and pull requests are welcome at [github.com/MedanoSoft/jimmy-commander](https://github.com/MedanoSoft/jimmy-commander). Please run `cargo test` in `src-tauri` and `pnpm build` before sending a change.
+
 ## Credits
+
+Built with [Tauri](https://tauri.app).
 
 File-type icons come from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT).
 
