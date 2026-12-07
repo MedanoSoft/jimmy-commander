@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
+#[cfg(target_os = "macos")]
 use tauri::menu::{MenuBuilder, SubmenuBuilder};
 
 #[derive(Serialize)]
@@ -30,6 +31,38 @@ fn ctx<E: std::fmt::Display>(path: &Path) -> impl FnOnce(E) -> String + '_ {
     move |err| format!("{}: {}", path.display(), err)
 }
 
+/// A path as the interface sees it: with forward slashes on every system.
+fn show(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if cfg!(windows) {
+        text.replace('\\', "/")
+    } else {
+        text.into_owned()
+    }
+}
+
+/// A path from the interface, in the form the system expects.
+fn native(path: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(path.replace('/', "\\"))
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+/// A command for a helper program; on Windows it does not flash a console window.
+fn tool(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
@@ -46,7 +79,15 @@ fn is_hidden(name: &str, link_meta: &fs::Metadata) -> bool {
             return true;
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        if link_meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 {
+            return true;
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = link_meta;
     false
 }
@@ -87,7 +128,27 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(src).map_err(ctx(src))?;
     if meta.file_type().is_symlink() {
         let target = fs::read_link(src).map_err(ctx(src))?;
+        #[cfg(unix)]
         std::os::unix::fs::symlink(target, dst).map_err(ctx(dst))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{symlink_dir, symlink_file};
+            let to_dir = fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false);
+            let made = if to_dir {
+                symlink_dir(&target, dst)
+            } else {
+                symlink_file(&target, dst)
+            };
+            // Creating links needs a privilege most accounts lack: copy the file the
+            // link points to instead.
+            match made {
+                Ok(()) => {}
+                Err(_) if !to_dir => {
+                    fs::copy(src, dst).map_err(ctx(dst))?;
+                }
+                Err(err) => return Err(ctx(dst)(err)),
+            }
+        }
     } else if meta.is_dir() {
         fs::create_dir(dst).map_err(ctx(dst))?;
         for item in fs::read_dir(src).map_err(ctx(src))? {
@@ -120,17 +181,15 @@ fn check_not_inside(src: &Path, dest_dir: &Path) -> Result<(), String> {
     let src_real = fs::canonicalize(src).map_err(ctx(src))?;
     let dest_real = fs::canonicalize(dest_dir).map_err(ctx(dest_dir))?;
     if dest_real.starts_with(&src_real) {
-        return Err(format!(
-            "Cannot put “{}” inside itself",
-            src.display()
-        ));
+        return Err(format!("Cannot put “{}” inside itself", src.display()));
     }
     Ok(())
 }
 
 #[tauri::command]
 async fn list_dir(path: String) -> Result<Vec<Entry>, String> {
-    let dir = Path::new(&path);
+    let dir = native(&path);
+    let dir = dir.as_path();
     let mut out = Vec::new();
     for item in fs::read_dir(dir).map_err(ctx(dir))? {
         let Ok(item) = item else { continue };
@@ -155,7 +214,7 @@ async fn list_dir(path: String) -> Result<Vec<Entry>, String> {
         out.push(Entry {
             hidden: is_hidden(&name, &link_meta),
             name,
-            path: item_path.to_string_lossy().into_owned(),
+            path: show(&item_path),
             is_dir: meta.is_dir(),
             is_symlink,
             size: if meta.is_dir() { 0 } else { meta.len() },
@@ -201,7 +260,8 @@ fn is_tree_dir(entry: &fs::DirEntry, show_hidden: bool) -> bool {
 /// of its own (so the tree only offers to expand folders that have something inside).
 #[tauri::command]
 async fn list_subdirs(path: String, show_hidden: bool) -> Result<Vec<TreeDir>, String> {
-    let dir = Path::new(&path);
+    let dir = native(&path);
+    let dir = dir.as_path();
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).map_err(ctx(dir))?.flatten() {
         if !is_tree_dir(&entry, show_hidden) {
@@ -213,7 +273,7 @@ async fn list_subdirs(path: String, show_hidden: bool) -> Result<Vec<TreeDir>, S
             .unwrap_or(false);
         out.push(TreeDir {
             name: entry.file_name().to_string_lossy().into_owned(),
-            path: child.to_string_lossy().into_owned(),
+            path: show(&child),
             has_children,
         });
     }
@@ -228,12 +288,12 @@ async fn places() -> Vec<Place> {
     let mut add = |name: &str, path: &Path, kind: &'static str| {
         out.push(Place {
             name: name.into(),
-            path: path.to_string_lossy().into_owned(),
+            path: show(path),
             kind,
         });
     };
-    if let Ok(home) = std::env::var("HOME") {
-        let home = PathBuf::from(home);
+    let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    if let Some(home) = std::env::var_os(home_var).map(PathBuf::from) {
         add("home", &home, "home");
         for (key, folder) in [
             ("desktop", "Desktop"),
@@ -247,22 +307,45 @@ async fn places() -> Vec<Place> {
             }
         }
     }
-    if Path::new("/Applications").is_dir() {
-        add("applications", Path::new("/Applications"), "folder");
+    #[cfg(windows)]
+    for letter in 'A'..='Z' {
+        // Each drive is its own root; `name` is the drive letter.
+        let root = PathBuf::from(format!("{letter}:\\"));
+        if root.is_dir() {
+            add(&format!("{letter}:"), &root, "volume");
+        }
     }
-    add("computer", Path::new("/"), "drive");
-    if let Ok(volumes) = fs::read_dir("/Volumes") {
-        for vol in volumes.flatten() {
-            let p = vol.path();
-            // The boot volume shows up in /Volumes as a symlink to "/".
-            let is_link = fs::symlink_metadata(&p)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(true);
-            let name = vol.file_name().to_string_lossy().into_owned();
-            if is_link || name.starts_with('.') || !p.is_dir() {
-                continue;
+    #[cfg(unix)]
+    {
+        if Path::new("/Applications").is_dir() {
+            add("applications", Path::new("/Applications"), "folder");
+        }
+        add("computer", Path::new("/"), "drive");
+        // Where removable and extra volumes are mounted.
+        let mut mount_dirs = vec![PathBuf::from("/Volumes")];
+        if cfg!(not(target_os = "macos")) {
+            if let Some(user) = std::env::var_os("USER") {
+                mount_dirs.push(Path::new("/media").join(&user));
+                mount_dirs.push(Path::new("/run/media").join(&user));
             }
-            add(&name, &p, "volume");
+            mount_dirs.push(PathBuf::from("/mnt"));
+        }
+        for mount_dir in mount_dirs {
+            let Ok(volumes) = fs::read_dir(&mount_dir) else {
+                continue;
+            };
+            for vol in volumes.flatten() {
+                let p = vol.path();
+                // The boot volume shows up in /Volumes as a symlink to "/".
+                let is_link = fs::symlink_metadata(&p)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true);
+                let name = vol.file_name().to_string_lossy().into_owned();
+                if is_link || name.starts_with('.') || !p.is_dir() {
+                    continue;
+                }
+                add(&name, &p, "volume");
+            }
         }
     }
     out
@@ -270,17 +353,25 @@ async fn places() -> Vec<Place> {
 
 #[tauri::command]
 async fn create_dir(parent: String, name: String) -> Result<String, String> {
-    let parent = Path::new(&parent);
+    let parent = native(&parent);
+    let parent = parent.as_path();
     let target = unique_path(parent, &name, false, "");
     fs::create_dir(&target).map_err(ctx(&target))?;
-    Ok(target.to_string_lossy().into_owned())
+    Ok(show(&target))
 }
 
 #[tauri::command]
 async fn rename_item(path: String, new_name: String) -> Result<String, String> {
-    let src = Path::new(&path);
+    let src = native(&path);
+    let src = src.as_path();
     let new_name = new_name.trim();
-    if new_name.is_empty() || new_name.contains('/') || new_name == "." || new_name == ".." {
+    let reserved = cfg!(windows) && new_name.contains(['\\', ':', '*', '?', '"', '<', '>', '|']);
+    if new_name.is_empty()
+        || new_name.contains('/')
+        || reserved
+        || new_name == "."
+        || new_name == ".."
+    {
         return Err("Invalid name".into());
     }
     let old_name = file_name(src)?;
@@ -297,7 +388,7 @@ async fn rename_item(path: String, new_name: String) -> Result<String, String> {
         return Err(format!("An item named “{new_name}” already exists"));
     }
     fs::rename(src, &target).map_err(ctx(src))?;
-    Ok(target.to_string_lossy().into_owned())
+    Ok(show(&target))
 }
 
 #[tauri::command]
@@ -310,29 +401,32 @@ async fn copy_items(
     if suffix.contains('/') {
         return Err("Invalid name".into());
     }
-    let dest_dir = Path::new(&dest_dir);
+    let dest_dir = native(&dest_dir);
+    let dest_dir = dest_dir.as_path();
     let mut created = Vec::new();
     for source in &sources {
-        let src = Path::new(source);
+        let src = native(source);
+        let src = src.as_path();
         check_not_inside(src, dest_dir)?;
         let name = file_name(src)?;
         let split_ext = !fs::symlink_metadata(src).map_err(ctx(src))?.is_dir();
         let target = unique_path(dest_dir, &name, split_ext, &suffix);
         copy_recursive(src, &target)?;
-        created.push(target.to_string_lossy().into_owned());
+        created.push(show(&target));
     }
     Ok(created)
 }
 
 #[tauri::command]
 async fn move_items(sources: Vec<String>, dest_dir: String) -> Result<Vec<String>, String> {
-    const EXDEV: i32 = 18;
-    let dest_dir = Path::new(&dest_dir);
+    let dest_dir = native(&dest_dir);
+    let dest_dir = dest_dir.as_path();
     let mut moved = Vec::new();
     for source in &sources {
-        let src = Path::new(source);
+        let src = native(source);
+        let src = src.as_path();
         let target = dest_dir.join(file_name(src)?);
-        if src == target {
+        if *src == *target {
             continue;
         }
         check_not_inside(src, dest_dir)?;
@@ -344,14 +438,14 @@ async fn move_items(sources: Vec<String>, dest_dir: String) -> Result<Vec<String
         }
         match fs::rename(src, &target) {
             Ok(()) => {}
-            Err(err) if err.raw_os_error() == Some(EXDEV) => {
+            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
                 // Different volume: copy, then remove the original only if the copy succeeded.
                 copy_recursive(src, &target)?;
                 remove_any(src)?;
             }
             Err(err) => return Err(ctx(src)(err)),
         }
-        moved.push(target.to_string_lossy().into_owned());
+        moved.push(show(&target));
     }
     Ok(moved)
 }
@@ -369,10 +463,12 @@ async fn trash_items(paths: Vec<String>) -> Result<(), String> {
     context
         .delete_all(&paths)
         .map_err(|err| format!("Could not move to the Trash: {err}"))?;
+    #[cfg(target_os = "macos")]
     play_trash_sound();
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 /// Plays the sound Finder makes when moving something to the Trash, without waiting for it.
 fn play_trash_sound() {
     const SOUND: &str = "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/dock/drag to trash.aif";
@@ -389,6 +485,7 @@ fn play_trash_sound() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn run_open(args: &[&str]) -> Result<(), String> {
     let status = Command::new("/usr/bin/open")
         .args(args)
@@ -401,19 +498,149 @@ fn run_open(args: &[&str]) -> Result<(), String> {
     }
 }
 
+/// Starts a program without waiting for it; the child is reaped when it ends.
+#[cfg(not(target_os = "macos"))]
+fn launch(cmd: &mut Command) -> Result<(), String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("Could not open: {err}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Whether a program with this name is on the PATH.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+        .unwrap_or(false)
+}
+
 #[tauri::command]
 async fn open_path(path: String) -> Result<(), String> {
-    run_open(&[&path])
+    #[cfg(target_os = "macos")]
+    return run_open(&[&path]);
+    #[cfg(windows)]
+    return launch(Command::new("explorer.exe").arg(native(&path)));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return launch(Command::new("xdg-open").arg(&path));
 }
 
 #[tauri::command]
 async fn open_in_terminal(path: String) -> Result<(), String> {
-    run_open(&["-a", "Terminal", &path])
+    #[cfg(target_os = "macos")]
+    return run_open(&["-a", "Terminal", &path]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x10;
+        let dir = native(&path);
+        // Windows Terminal when installed, otherwise a plain command prompt.
+        if launch(Command::new("wt.exe").arg("-d").arg(&dir)).is_ok() {
+            return Ok(());
+        }
+        return launch(
+            Command::new("cmd.exe")
+                .current_dir(&dir)
+                .creation_flags(CREATE_NEW_CONSOLE),
+        );
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        const TERMINALS: [&str; 8] = [
+            "x-terminal-emulator",
+            "gnome-terminal",
+            "ptyxis",
+            "konsole",
+            "xfce4-terminal",
+            "kitty",
+            "alacritty",
+            "xterm",
+        ];
+        for terminal in TERMINALS {
+            if on_path(terminal) {
+                return launch(Command::new(terminal).current_dir(&path));
+            }
+        }
+        return Err("No terminal program was found".into());
+    }
 }
 
 #[tauri::command]
 async fn reveal_in_finder(path: String) -> Result<(), String> {
-    run_open(&["-R", &path])
+    #[cfg(target_os = "macos")]
+    return run_open(&["-R", &path]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let item = native(&path);
+        return launch(
+            Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", item.display())),
+        );
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Ask the file manager to select the item; if none answers, open its folder.
+        let mut uri = String::from("file://");
+        for byte in path.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+                uri.push(byte as char);
+            } else {
+                uri.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        let selected = Command::new("dbus-send")
+            .args([
+                "--session",
+                "--dest=org.freedesktop.FileManager1",
+                "--type=method_call",
+                "/org/freedesktop/FileManager1",
+                "org.freedesktop.FileManager1.ShowItems",
+            ])
+            .arg(format!("array:string:{uri}"))
+            .arg("string:")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if selected {
+            return Ok(());
+        }
+        let folder = Path::new(&path).parent().unwrap_or(Path::new("/"));
+        return launch(Command::new("xdg-open").arg(folder));
+    }
+}
+
+/// The program that reads archives, and whether it is bsdtar (zip, tar, 7z, rar,
+/// iso, cpio) rather than GNU tar (tar formats only).
+fn tar_program() -> (PathBuf, bool) {
+    #[cfg(target_os = "macos")]
+    return (PathBuf::from("/usr/bin/tar"), true);
+    #[cfg(windows)]
+    {
+        // Windows 10 and later ship bsdtar as tar.exe.
+        let root = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+        let bundled = root.join("System32").join("tar.exe");
+        return if bundled.is_file() {
+            (bundled, true)
+        } else {
+            (PathBuf::from("tar.exe"), true)
+        };
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    return if on_path("bsdtar") {
+        (PathBuf::from("bsdtar"), true)
+    } else {
+        (PathBuf::from("tar"), false)
+    };
 }
 
 /// Archive name without its extension (`a.tar.gz` -> `a`); mirrors `archiveStem` in the interface.
@@ -437,36 +664,41 @@ fn extract_into(src: &Path, dir: &Path, members: &[String]) -> Result<(), String
     let lower = name.to_ascii_lowercase();
     let gz = lower.ends_with(".gz") && !lower.ends_with(".tar.gz");
     let bz2 = lower.ends_with(".bz2") && !lower.ends_with(".tar.bz2");
-    let output = if gz || bz2 {
+    if gz || bz2 {
         // A single compressed file, not an archive: decompress it to one file.
         let target = dir.join(archive_stem(&name));
-        let file = fs::File::create(&target).map_err(ctx(&target))?;
-        Command::new(if gz { "/usr/bin/gzip" } else { "/usr/bin/bzip2" })
-            .arg("-dc")
-            .arg(src)
-            .stdout(file)
-            .output()
-    } else {
-        // bsdtar reads zip, tar (gz/bz2/xz/zst), 7z, rar, iso and cpio, and refuses
-        // entries that would land outside `dir` (absolute paths, "..").
-        Command::new("/usr/bin/tar")
-            .arg("-xf")
-            .arg(src)
-            .arg("-C")
-            .arg(dir)
-            // bsdtar reads member names as glob patterns: escape so "a [1].txt" means itself.
-            .args(members.iter().map(|m| {
-                m.chars().fold(String::new(), |mut out, c| {
-                    if matches!(c, '\\' | '*' | '?' | '[') {
-                        out.push('\\');
-                    }
-                    out.push(c);
-                    out
-                })
-            }))
-            .output()
+        let input = fs::File::open(src).map_err(ctx(src))?;
+        let mut out = fs::File::create(&target).map_err(ctx(&target))?;
+        let copied = if gz {
+            std::io::copy(&mut flate2::read::MultiGzDecoder::new(input), &mut out)
+        } else {
+            std::io::copy(&mut bzip2::read::MultiBzDecoder::new(input), &mut out)
+        };
+        return copied.map(|_| ()).map_err(|err| format!("{name}: {err}"));
     }
-    .map_err(|err| format!("{}: {err}", src.display()))?;
+    // bsdtar reads zip, tar (gz/bz2/xz/zst), 7z, rar, iso and cpio, and refuses
+    // entries that would land outside `dir` (absolute paths, "..").
+    let (tar, is_bsdtar) = tar_program();
+    let output = tool(tar)
+        .arg("-xf")
+        .arg(src)
+        .arg("-C")
+        .arg(dir)
+        .args(members.iter().map(|m| {
+            if !is_bsdtar {
+                return m.clone();
+            }
+            // bsdtar reads member names as glob patterns: escape so "a [1].txt" means itself.
+            m.chars().fold(String::new(), |mut out, c| {
+                if matches!(c, '\\' | '*' | '?' | '[') {
+                    out.push('\\');
+                }
+                out.push(c);
+                out
+            })
+        }))
+        .output()
+        .map_err(|err| format!("{}: {err}", src.display()))?;
     if output.status.success() {
         return Ok(());
     }
@@ -480,7 +712,8 @@ fn extract_into(src: &Path, dir: &Path, members: &[String]) -> Result<(), String
 #[tauri::command]
 async fn extract_archive(path: String, into_folder: bool) -> Result<Vec<String>, String> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let src = Path::new(&path);
+    let src = native(&path);
+    let src = src.as_path();
     let parent = src
         .parent()
         .ok_or_else(|| format!("{}: no parent folder", src.display()))?;
@@ -493,7 +726,7 @@ async fn extract_archive(path: String, into_folder: bool) -> Result<Vec<String>,
             let _ = fs::remove_dir_all(&target); // only what this call just created
             return Err(err);
         }
-        return Ok(vec![target.to_string_lossy().into_owned()]);
+        return Ok(vec![show(&target)]);
     }
 
     // "Here": unpack into a private folder first, then move each top-level item
@@ -512,7 +745,7 @@ async fn extract_archive(path: String, into_folder: bool) -> Result<Vec<String>,
             let is_dir = item.file_type().map(|t| t.is_dir()).unwrap_or(false);
             let target = unique_path(parent, &item_name, !is_dir, "");
             fs::rename(item.path(), &target).map_err(ctx(&target))?;
-            made.push(target.to_string_lossy().into_owned());
+            made.push(show(&target));
         }
         Ok(made)
     });
@@ -530,8 +763,10 @@ async fn extract_entries(
 ) -> Result<Vec<String>, String> {
     use std::path::Component;
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let src = Path::new(&path);
-    let dest = Path::new(&dest_dir);
+    let src = native(&path);
+    let src = src.as_path();
+    let dest = native(&dest_dir);
+    let dest = dest.as_path();
     for entry in &entries {
         // Only plain relative paths: nothing that could reach outside the work folder
         // or be read by tar as an option.
@@ -562,7 +797,7 @@ async fn extract_entries(
             };
             let target = unique_path(dest, &file_name(&from)?, !meta.is_dir(), "");
             fs::rename(&from, &target).map_err(ctx(&target))?;
-            made.push(target.to_string_lossy().into_owned());
+            made.push(show(&target));
         }
         Ok(made)
     });
@@ -583,7 +818,8 @@ async fn list_archive(path: String) -> Result<ArchiveListing, String> {
     const MAX_ENTRIES: usize = 2000;
     const MAX_BYTES: u64 = 512 * 1024;
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let src = Path::new(&path);
+    let src = native(&path);
+    let src = src.as_path();
     let name = file_name(src)?;
     let lower = name.to_ascii_lowercase();
     if (lower.ends_with(".gz") && !lower.ends_with(".tar.gz"))
@@ -601,7 +837,7 @@ async fn list_archive(path: String) -> Result<ArchiveListing, String> {
     fs::create_dir_all(&root).map_err(ctx(&root))?;
     let out_path = root.join(format!("listing-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
     let out = fs::File::create(&out_path).map_err(ctx(&out_path))?;
-    let mut child = Command::new("/usr/bin/tar")
+    let mut child = tool(tar_program().0)
         .arg("-tf")
         .arg(src)
         .stdout(out)
@@ -651,7 +887,8 @@ async fn list_archive(path: String) -> Result<ArchiveListing, String> {
 #[tauri::command]
 async fn preview_text(path: String) -> Result<Option<String>, String> {
     const LIMIT: u64 = 64 * 1024;
-    let src = Path::new(&path);
+    let src = native(&path);
+    let src = src.as_path();
     let mut buf = Vec::new();
     fs::File::open(src)
         .map_err(ctx(src))?
@@ -664,9 +901,9 @@ async fn preview_text(path: String) -> Result<Option<String>, String> {
     match std::str::from_utf8(&buf) {
         Ok(text) => Ok(Some(text.to_owned())),
         // Only a character cut in half by the size limit: keep what is whole.
-        Err(err) if err.error_len().is_none() => {
-            Ok(Some(String::from_utf8_lossy(&buf[..err.valid_up_to()]).into_owned()))
-        }
+        Err(err) if err.error_len().is_none() => Ok(Some(
+            String::from_utf8_lossy(&buf[..err.valid_up_to()]).into_owned(),
+        )),
         Err(_) => Ok(None),
     }
 }
@@ -676,41 +913,51 @@ fn preview_cache() -> PathBuf {
 }
 
 /// Renders a Quick Look thumbnail (PDF, Office, apps…) and returns the PNG's path.
+/// Only macOS has Quick Look; elsewhere there is no thumbnail.
 #[tauri::command]
 async fn quicklook_thumbnail(path: String) -> Result<String, String> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let root = preview_cache();
-    // Keep the previous thumbnail (it may still be on screen); drop older ones.
-    if n >= 2 {
-        let _ = fs::remove_dir_all(root.join((n - 2).to_string()));
-    }
-    let out = root.join(n.to_string());
-    fs::create_dir_all(&out).map_err(ctx(&out))?;
-    let src = Path::new(&path);
-    let mut child = Command::new("/usr/bin/qlmanage")
-        .args(["-t", "-s", "1024", "-o"])
-        .arg(&out)
-        .arg(src)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| format!("Quick Look: {err}"))?;
-    // qlmanage never returns for some items (app bundles, for one): give up after a while.
-    let deadline = Instant::now() + Duration::from_secs(6);
-    while child.try_wait().map_err(|err| err.to_string())?.is_none() {
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("No preview".into());
-        }
-        std::thread::sleep(Duration::from_millis(40));
-    }
-    let png = out.join(format!("{}.png", file_name(src)?));
-    if png.is_file() {
-        Ok(png.to_string_lossy().into_owned())
-    } else {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
         Err("No preview".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = preview_cache();
+        // Keep the previous thumbnail (it may still be on screen); drop older ones.
+        if n >= 2 {
+            let _ = fs::remove_dir_all(root.join((n - 2).to_string()));
+        }
+        let out = root.join(n.to_string());
+        fs::create_dir_all(&out).map_err(ctx(&out))?;
+        let src = native(&path);
+        let src = src.as_path();
+        let mut child = Command::new("/usr/bin/qlmanage")
+            .args(["-t", "-s", "1024", "-o"])
+            .arg(&out)
+            .arg(src)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("Quick Look: {err}"))?;
+        // qlmanage never returns for some items (app bundles, for one): give up after a while.
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while child.try_wait().map_err(|err| err.to_string())?.is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("No preview".into());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let png = out.join(format!("{}.png", file_name(src)?));
+        if png.is_file() {
+            Ok(show(&png))
+        } else {
+            Err("No preview".into())
+        }
     }
 }
 
@@ -719,34 +966,39 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let _ = fs::remove_dir_all(preview_cache());
-            // No "Select All" item on purpose: Cmd+A must reach the page to select files.
-            let app_menu = SubmenuBuilder::new(app, "Jimmy Commander")
-                .about(None)
-                .separator()
-                .hide()
-                .hide_others()
-                .show_all()
-                .separator()
-                .quit()
-                .build()?;
-            let edit_menu = SubmenuBuilder::new(app, "Edit")
-                .undo()
-                .redo()
-                .separator()
-                .cut()
-                .copy()
-                .paste()
-                .build()?;
-            let window_menu = SubmenuBuilder::new(app, "Window")
-                .minimize()
-                .fullscreen()
-                .separator()
-                .close_window()
-                .build()?;
-            let menu = MenuBuilder::new(app)
-                .items(&[&app_menu, &edit_menu, &window_menu])
-                .build()?;
-            app.set_menu(menu)?;
+            #[cfg(not(target_os = "macos"))]
+            let _ = app;
+            #[cfg(target_os = "macos")]
+            {
+                // No "Select All" item on purpose: Cmd+A must reach the page to select files.
+                let app_menu = SubmenuBuilder::new(app, "Jimmy Commander")
+                    .about(None)
+                    .separator()
+                    .hide()
+                    .hide_others()
+                    .show_all()
+                    .separator()
+                    .quit()
+                    .build()?;
+                let edit_menu = SubmenuBuilder::new(app, "Edit")
+                    .undo()
+                    .redo()
+                    .separator()
+                    .cut()
+                    .copy()
+                    .paste()
+                    .build()?;
+                let window_menu = SubmenuBuilder::new(app, "Window")
+                    .minimize()
+                    .fullscreen()
+                    .separator()
+                    .close_window()
+                    .build()?;
+                let menu = MenuBuilder::new(app)
+                    .items(&[&app_menu, &edit_menu, &window_menu])
+                    .build()?;
+                app.set_menu(menu)?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -788,7 +1040,17 @@ mod tests {
     }
 
     fn s(path: &Path) -> String {
-        path.to_string_lossy().into_owned()
+        show(path)
+    }
+
+    /// Runs the archive program inside `dir`.
+    fn tar_in(dir: &Path, args: &[&str]) {
+        let done = tool(tar_program().0)
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "tar {args:?} failed");
     }
 
     #[test]
@@ -810,10 +1072,19 @@ mod tests {
         fs::write(dir.join("src/deep/f.txt"), "x").unwrap();
         fs::create_dir(dir.join("dst")).unwrap();
         block_on(copy_test(vec![s(&dir.join("src"))], s(&dir.join("dst")))).unwrap();
-        assert_eq!(fs::read_to_string(dir.join("dst/src/deep/f.txt")).unwrap(), "x");
-        let err = block_on(copy_test(vec![s(&dir.join("src"))], s(&dir.join("src/deep"))));
+        assert_eq!(
+            fs::read_to_string(dir.join("dst/src/deep/f.txt")).unwrap(),
+            "x"
+        );
+        let err = block_on(copy_test(
+            vec![s(&dir.join("src"))],
+            s(&dir.join("src/deep")),
+        ));
         assert!(err.is_err());
-        let err = block_on(move_items(vec![s(&dir.join("src"))], s(&dir.join("src/deep"))));
+        let err = block_on(move_items(
+            vec![s(&dir.join("src"))],
+            s(&dir.join("src/deep")),
+        ));
         assert!(err.is_err());
         assert!(dir.join("src/deep/f.txt").exists());
         fs::remove_dir_all(dir).unwrap();
@@ -850,7 +1121,10 @@ mod tests {
         fs::write(dir.join("Nueva carpeta 2/f.txt"), "x").unwrap();
         let mut tree = block_on(list_subdirs(s(&dir), false)).unwrap();
         tree.sort_by(|a, b| a.name.cmp(&b.name));
-        let flags: Vec<_> = tree.iter().map(|d| (d.name.as_str(), d.has_children)).collect();
+        let flags: Vec<_> = tree
+            .iter()
+            .map(|d| (d.name.as_str(), d.has_children))
+            .collect();
         assert_eq!(flags, vec![("Fotos", true), ("Nueva carpeta 2", false)]);
         let shown = block_on(list_subdirs(s(&dir), true)).unwrap();
         assert!(shown.iter().all(|d| d.has_children));
@@ -869,14 +1143,20 @@ mod tests {
         let text = block_on(preview_text(s(&dir.join("t.txt")))).unwrap();
         assert_eq!(text.as_deref(), Some("hola ñ"));
         assert_eq!(block_on(preview_text(s(&dir.join("b.bin")))).unwrap(), None);
-        assert_eq!(block_on(preview_text(s(&dir.join("latin1.txt")))).unwrap(), None);
+        assert_eq!(
+            block_on(preview_text(s(&dir.join("latin1.txt")))).unwrap(),
+            None
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn quicklook_gives_up_instead_of_hanging() {
         let started = Instant::now();
-        let _ = block_on(quicklook_thumbnail("/System/Applications/Calculator.app".into()));
+        let _ = block_on(quicklook_thumbnail(
+            "/System/Applications/Calculator.app".into(),
+        ));
         assert!(started.elapsed() < Duration::from_secs(10));
         let dir = scratch("ql");
         fs::write(dir.join("nota.rtf"), r"{\rtf1 hola}").unwrap();
@@ -891,14 +1171,21 @@ mod tests {
         fs::create_dir_all(dir.join("src/sub")).unwrap();
         fs::write(dir.join("src/a.txt"), "zip-a").unwrap();
         fs::write(dir.join("src/sub/b.txt"), "zip-b").unwrap();
-        let run = |tool: &str, args: &[&str]| {
-            let ok = Command::new(tool).args(args).current_dir(dir.join("src")).output().unwrap();
-            assert!(ok.status.success(), "{tool} failed");
-        };
-        run("/usr/bin/zip", &["-qr", "../pack.zip", "a.txt", "sub"]);
-        run("/usr/bin/tar", &["-czf", "../pack.tar.gz", "a.txt", "sub"]);
+        tar_in(
+            &dir.join("src"),
+            &["-a", "-cf", "../pack.zip", "a.txt", "sub"],
+        );
+        tar_in(
+            &dir.join("src"),
+            &["-czf", "../pack.tar.gz", "a.txt", "sub"],
+        );
         fs::write(dir.join("note.txt"), "solo").unwrap();
-        run("/usr/bin/gzip", &["-k", "../note.txt"]);
+        let mut gz = flate2::write::GzEncoder::new(
+            fs::File::create(dir.join("note.txt.gz")).unwrap(),
+            flate2::Compression::default(),
+        );
+        std::io::Write::write_all(&mut gz, b"solo").unwrap();
+        gz.finish().unwrap();
         fs::remove_dir_all(dir.join("src")).unwrap();
 
         // An existing file with the same name as one in the archive must survive.
@@ -911,7 +1198,10 @@ mod tests {
 
         let made = block_on(extract_archive(s(&dir.join("pack.tar.gz")), true)).unwrap();
         assert_eq!(made, vec![s(&dir.join("pack"))]);
-        assert_eq!(fs::read_to_string(dir.join("pack/sub/b.txt")).unwrap(), "zip-b");
+        assert_eq!(
+            fs::read_to_string(dir.join("pack/sub/b.txt")).unwrap(),
+            "zip-b"
+        );
         let made = block_on(extract_archive(s(&dir.join("pack.zip")), true)).unwrap();
         assert_eq!(made, vec![s(&dir.join("pack 2"))]);
 
@@ -935,7 +1225,9 @@ mod tests {
         assert!(block_on(extract_archive(s(&dir.join("fake.zip")), false)).is_err());
         assert!(!dir.join("fake").exists());
         let leftovers = fs::read_dir(&dir).unwrap().flatten();
-        assert!(!leftovers.map(|e| e.file_name()).any(|n| n.to_string_lossy().starts_with(".jc-extract")));
+        assert!(!leftovers
+            .map(|e| e.file_name())
+            .any(|n| n.to_string_lossy().starts_with(".jc-extract")));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -946,13 +1238,18 @@ mod tests {
         fs::write(dir.join("src/a.txt"), "a").unwrap();
         fs::write(dir.join("src/sub/b.txt"), "b").unwrap();
         fs::write(dir.join("src/sub/deep/c [1].txt"), "c").unwrap();
-        // -D: no folder entries, so "sub" exists only as a prefix of other names.
-        let zipped = Command::new("/usr/bin/zip")
-            .args(["-qrD", "../pack.zip", "a.txt", "sub"])
-            .current_dir(dir.join("src"))
-            .output()
-            .unwrap();
-        assert!(zipped.status.success());
+        // Only files are named, so "sub" exists in the archive only as a prefix of other names.
+        tar_in(
+            &dir.join("src"),
+            &[
+                "-a",
+                "-cf",
+                "../pack.zip",
+                "a.txt",
+                "sub/b.txt",
+                "sub/deep/c [1].txt",
+            ],
+        );
         fs::remove_dir_all(dir.join("src")).unwrap();
         let zip = s(&dir.join("pack.zip"));
         let out = dir.join("out");
@@ -966,7 +1263,10 @@ mod tests {
         };
 
         assert_eq!(pick(&["sub"]).unwrap(), vec![s(&out.join("sub"))]);
-        assert_eq!(fs::read_to_string(out.join("sub/deep/c [1].txt")).unwrap(), "c");
+        assert_eq!(
+            fs::read_to_string(out.join("sub/deep/c [1].txt")).unwrap(),
+            "c"
+        );
         assert!(!out.join("a.txt").exists());
 
         let made = pick(&["sub/deep/c [1].txt", "a.txt"]).unwrap();
@@ -977,7 +1277,9 @@ mod tests {
         assert!(pick(&["/etc/hosts"]).is_err());
         assert!(pick(&["missing.txt"]).is_err());
         let leftovers = fs::read_dir(&out).unwrap().flatten();
-        assert!(!leftovers.map(|e| e.file_name()).any(|n| n.to_string_lossy().starts_with(".jc-")));
+        assert!(!leftovers
+            .map(|e| e.file_name())
+            .any(|n| n.to_string_lossy().starts_with(".jc-")));
         fs::remove_dir_all(dir).unwrap();
     }
 }

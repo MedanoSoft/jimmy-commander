@@ -1,3 +1,5 @@
+import { isMac, isWin, keys } from "./platform";
+
 export type Lang = "en" | "es";
 
 const en = {
@@ -49,6 +51,7 @@ const en = {
   emptyFolder: "This folder is empty.",
   absPath: "Type an absolute path, for example /Users or ~/Documents",
   thisMac: "This Mac",
+  thisComputer: "Computer",
 
   // status bar
   item1: "1 item",
@@ -93,6 +96,8 @@ const en = {
   keyEnter: "Enter",
   openTerminal: "Open in Terminal",
   revealFinder: "Show in Finder",
+  revealExplorer: "Show in File Explorer",
+  revealFiles: "Show in file manager",
   copyToOther: "Copy to other pane",
   moveToOther: "Move to other pane",
   copyPath: "Copy path",
@@ -165,6 +170,7 @@ const es: Record<Key, string> = {
   emptyFolder: "Esta carpeta está vacía.",
   absPath: "Escribe una ruta absoluta, por ejemplo /Users o ~/Documents",
   thisMac: "Este Mac",
+  thisComputer: "Equipo",
 
   item1: "1 elemento",
   itemN: "{n} elementos",
@@ -204,6 +210,8 @@ const es: Record<Key, string> = {
   keyEnter: "Intro",
   openTerminal: "Abrir en Terminal",
   revealFinder: "Mostrar en Finder",
+  revealExplorer: "Mostrar en el Explorador de archivos",
+  revealFiles: "Mostrar en el gestor de archivos",
   copyToOther: "Copiar al otro panel",
   moveToOther: "Mover al otro panel",
   copyPath: "Copiar ruta",
@@ -237,8 +245,18 @@ export function setLang(value: string | undefined): void {
 }
 
 /** Translates `key`, filling `{name}` placeholders from `vars`. */
+/** Wording that names a macOS feature, and what to say instead on other systems. */
+function forPlatform(key: Key): Key {
+  if (isMac) return key;
+  if (key === "thisMac" || key === "place.computer") return "thisComputer";
+  if (key === "revealFinder") return isWin ? "revealExplorer" : "revealFiles";
+  return key;
+}
+
 export function t(key: Key, vars?: Record<string, string | number>): string {
-  const text = tables[lang][key];
+  let text = keys(tables[lang][forPlatform(key)]);
+  // Windows calls it the Recycle Bin (the Spanish text already fits both).
+  if (isWin && lang === "en") text = text.replace(/(the )?Trash/g, "the Recycle Bin");
   return vars ? text.replace(/\{(\w+)\}/g, (_, name: string) => String(vars[name] ?? "")) : text;
 }
 

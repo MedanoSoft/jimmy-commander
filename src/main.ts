@@ -2,6 +2,7 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { fileIconUrl, onAppearanceChange } from "./icons";
 import { count, getLang, setLang, t, type Key, type Lang } from "./i18n";
+import { isMac, isWin, keys } from "./platform";
 
 interface Entry {
   name: string;
@@ -101,9 +102,44 @@ function esc(text: string): string {
   return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
+// Paths always use forward slashes here, on Windows too ("C:/Users/me"); the
+// backend converts. A Windows drive root is written "C:/".
+
+/** The top of a tree: "/" or a Windows drive such as "C:/". */
+function isRoot(path: string): boolean {
+  return path === "/" || /^[A-Za-z]:\/$/.test(path);
+}
+
 function parentOf(path: string): string | null {
-  if (path === "/") return null;
-  return path.slice(0, path.lastIndexOf("/")) || "/";
+  if (isRoot(path)) return null;
+  const head = path.slice(0, path.lastIndexOf("/"));
+  if (head === "") return "/";
+  return /^[A-Za-z]:$/.test(head) ? `${head}/` : head;
+}
+
+/** Whether `path` is `dir` itself or somewhere inside it. */
+function isInside(path: string, dir: string): boolean {
+  return path === dir || path.startsWith(dir.endsWith("/") ? dir : `${dir}/`);
+}
+
+/** A path from outside the app (typed, or dropped from another program) in our form. */
+function normalizePath(path: string): string {
+  return isWin ? path.replace(/\\/g, "/") : path;
+}
+
+/** URL the webview can load a local file from. */
+function assetUrl(path: string): string {
+  return convertFileSrc(isWin ? path.replace(/\//g, "\\") : path);
+}
+
+/** The key that adds to or removes from a selection: ⌘ on macOS, Ctrl elsewhere. */
+function toggleKey(ev: MouseEvent): boolean {
+  return isMac ? ev.metaKey : ev.ctrlKey;
+}
+
+/** Ctrl+click is a secondary click on macOS only. */
+function isSecondaryClick(ev: MouseEvent): boolean {
+  return ev.button !== 0 || (isMac && ev.ctrlKey);
 }
 
 function extOf(e: Entry): string {
@@ -244,10 +280,10 @@ function createPane(index: number): Pane {
   pane.rowsEl.addEventListener("mousedown", (ev) => {
     if ((ev.target as HTMLElement).tagName === "INPUT") return;
     setActive(index);
-    if (ev.button !== 0 || ev.ctrlKey) return; // the contextmenu handler takes these
+    if (isSecondaryClick(ev)) return; // the contextmenu handler takes these
     const row = (ev.target as HTMLElement).closest<HTMLElement>(".row");
     if (!row) {
-      if (!ev.metaKey && !ev.shiftKey) pane.selected.clear();
+      if (!toggleKey(ev) && !ev.shiftKey) pane.selected.clear();
       paint(pane);
       return;
     }
@@ -255,7 +291,7 @@ function createPane(index: number): Pane {
     const path = pane.view[i].path;
     if (ev.shiftKey) {
       selectRange(pane, pane.anchor, i);
-    } else if (ev.metaKey) {
+    } else if (toggleKey(ev)) {
       if (!pane.selected.delete(path)) pane.selected.add(path);
       pane.anchor = i;
     } else {
@@ -435,10 +471,11 @@ async function load(pane: Pane, select?: string[]): Promise<void> {
 }
 
 async function navigate(pane: Pane, rawPath: string, push = true, select?: string): Promise<boolean> {
-  let path = rawPath.trim();
+  let path = normalizePath(rawPath.trim());
   if (path === "~" || path.startsWith("~/")) path = home + path.slice(1);
-  if (path.length > 1) path = path.replace(/\/+$/, "") || "/";
-  if (!path.startsWith("/")) {
+  if (/^[A-Za-z]:$/.test(path)) path += "/";
+  if (!isRoot(path)) path = path.replace(/\/+$/, "") || "/";
+  if (!(isWin ? /^[A-Za-z]:\//.test(path) : path.startsWith("/"))) {
     toast(t("absPath"), true);
     return false;
   }
@@ -546,11 +583,13 @@ function renderCrumbs(): void {
   const path = panes[active].path;
   const parts = path.split("/").filter(Boolean);
   let acc = "";
-  const crumbs = [`<span class="crumb" data-path="/">${esc(t("thisMac"))}</span>`];
-  for (const part of parts) {
-    acc += `/${part}`;
-    crumbs.push(`<span class="crumb" data-path="${esc(acc)}">${esc(part)}</span>`);
-  }
+  // On Windows the first crumb is the drive ("C:"); elsewhere it is the computer's root.
+  const crumbs = isWin ? [] : [`<span class="crumb" data-path="/">${esc(t("thisMac"))}</span>`];
+  parts.forEach((part, i) => {
+    const isDrive = isWin && i === 0;
+    acc += isDrive ? part : `/${part}`;
+    crumbs.push(`<span class="crumb" data-path="${esc(isDrive ? `${acc}/` : acc)}">${esc(part)}</span>`);
+  });
   crumbsEl.innerHTML = crumbs.join('<span class="crumb-sep">›</span>');
   crumbsEl.scrollLeft = crumbsEl.scrollWidth; // keep the deepest folders in view
 }
@@ -576,7 +615,7 @@ function updateChrome(): void {
   const setDisabled = (sel: string, off: boolean) => (($(sel) as HTMLButtonElement).disabled = off);
   setDisabled("#btn-back", pane.hIndex <= 0);
   setDisabled("#btn-forward", pane.hIndex >= pane.history.length - 1);
-  setDisabled("#btn-up", pane.path === "/");
+  setDisabled("#btn-up", isRoot(pane.path));
   for (const cmd of ["cut", "copy", "delete", "copy-other", "move-other"]) {
     setDisabled(`[data-cmd="${cmd}"]`, selection.length === 0);
   }
@@ -660,7 +699,7 @@ async function revealInTree(path: string): Promise<void> {
   const token = ++revealToken;
   const hint = treeHint?.path === path ? treeHint : null;
   treeHint = null;
-  const isWithin = (dir: string) => dir === "/" || path === dir || path.startsWith(`${dir}/`);
+  const isWithin = (dir: string) => isInside(path, dir);
   // Start from the clicked node, or from the most specific root that contains the path
   // (Documents rather than Home rather than This Mac).
   let node =
@@ -961,14 +1000,14 @@ function paintArc(): void {
 
 previewEl.addEventListener("mousedown", (ev) => {
   const row = (ev.target as HTMLElement).closest<HTMLElement>(".arc-row");
-  if (!arc || !row || ev.button !== 0 || ev.ctrlKey) return;
+  if (!arc || !row || isSecondaryClick(ev)) return;
   ev.preventDefault();
   const path = row.dataset.path!;
   const i = arc.order.indexOf(path);
   if (ev.shiftKey) {
     const [lo, hi] = arc.anchor < i ? [arc.anchor, i] : [i, arc.anchor];
     arc.selected = new Set(arc.order.slice(lo, hi + 1));
-  } else if (ev.metaKey) {
+  } else if (toggleKey(ev)) {
     if (!arc.selected.delete(path)) arc.selected.add(path);
     arc.anchor = i;
   } else {
@@ -1041,7 +1080,7 @@ async function renderPreview(): Promise<void> {
   };
   const bigIcon = `<div class="preview-icon">${iconFor(entry)}</div>`;
   const ext = extOf(entry);
-  const src = esc(convertFileSrc(entry.path));
+  const src = esc(assetUrl(entry.path));
 
   if (entry.is_dir) return show(bigIcon); // folders and app bundles: Quick Look hangs on apps
   if (isArchive(entry)) {
@@ -1076,7 +1115,7 @@ async function renderPreview(): Promise<void> {
   if (text !== null) return show(`<pre>${esc(text)}</pre>`);
   try {
     const png = await invoke<string>("quicklook_thumbnail", { path: entry.path });
-    show(`<img src="${esc(convertFileSrc(png))}" alt="" />`);
+    show(`<img src="${esc(assetUrl(png))}" alt="" />`);
   } catch {
     // Nothing can render it: the icon and details stay.
   }
@@ -1203,12 +1242,16 @@ function dropTargetAt(x: number, y: number, dragged: string[]): DropTarget | nul
   return { path: pane.path, el: pane.rowsEl };
 }
 
+/** The drive or mounted volume a path is on, to tell a move from a copy when dragging. */
 function volumeOf(path: string): string {
-  return path.startsWith("/Volumes/") ? path.split("/").slice(0, 3).join("/") : "/";
+  if (isWin) return path.slice(0, 3);
+  const mount = isMac ? /^\/Volumes\/[^/]+/ : /^\/(media|run\/media)\/[^/]+\/[^/]+|^\/mnt\/[^/]+/;
+  return mount.exec(path)?.[0] ?? "/";
 }
 
 function baseName(path: string): string {
-  return path === "/" ? t("thisMac") : path.slice(path.lastIndexOf("/") + 1);
+  if (path === "/") return t("thisMac");
+  return isRoot(path) ? path.slice(0, 2) : path.slice(path.lastIndexOf("/") + 1);
 }
 
 function autoScroll(x: number, y: number): void {
@@ -1236,7 +1279,7 @@ function updateDrag(ev: MouseEvent): void {
   if (target) {
     // Like Explorer: move within a volume, copy across volumes; Option forces a copy.
     drag.copy = ev.altKey || volumeOf(target.path) !== volumeOf(drag.paths[0]);
-    const intoItself = drag.paths.some((p) => target.path === p || target.path.startsWith(`${p}/`));
+    const intoItself = drag.paths.some((p) => isInside(target.path, p));
     const alreadyThere = !drag.copy && drag.paths.every((p) => parentOf(p) === target.path);
     if (!intoItself && !alreadyThere) {
       drag.target = target.path;
@@ -1320,7 +1363,7 @@ void getCurrentWebview().onDragDropEvent((event) => {
   const target = dropTargetAt(x, y, []);
   if (payload.type === "drop") {
     setDropHighlight(null);
-    if (target && payload.paths.length) void transfer(payload.paths, target.path, false);
+    if (target && payload.paths.length) void transfer(payload.paths.map(normalizePath), target.path, false);
   } else {
     setDropHighlight(target?.el ?? null);
   }
@@ -1524,9 +1567,9 @@ function itemMenu(pane: Pane): (MenuItem | null)[] {
   }
   items.push(
     null,
-    { label: t("cut"), key: "⌘X", action: COMMANDS.cut },
-    { label: t("copy"), key: "⌘C", action: COMMANDS.copy },
-    { label: t("paste"), key: "⌘V", disabled: !clipboard, action: COMMANDS.paste },
+    { label: t("cut"), key: keys("⌘X"), action: COMMANDS.cut },
+    { label: t("copy"), key: keys("⌘C"), action: COMMANDS.copy },
+    { label: t("paste"), key: keys("⌘V"), disabled: !clipboard, action: COMMANDS.paste },
   );
   if (dual) {
     items.push(
@@ -1539,17 +1582,17 @@ function itemMenu(pane: Pane): (MenuItem | null)[] {
     null,
     { label: t("copyPath"), action: () => copyPaths(selection.map((e) => e.path)) },
     { label: t("rename"), key: "F2", disabled: !single, action: startRename },
-    { label: t("delete"), key: "⌘⌫", action: COMMANDS.delete },
+    { label: t("delete"), key: keys("⌘⌫"), action: COMMANDS.delete },
   );
   return items;
 }
 
 function backgroundMenu(pane: Pane): (MenuItem | null)[] {
   return [
-    { label: t("newFolder"), key: "⌘⇧N", action: COMMANDS["new-folder"] },
-    { label: t("paste"), key: "⌘V", disabled: !clipboard, action: COMMANDS.paste },
+    { label: t("newFolder"), key: keys("⌘⇧N"), action: COMMANDS["new-folder"] },
+    { label: t("paste"), key: keys("⌘V"), disabled: !clipboard, action: COMMANDS.paste },
     null,
-    { label: t("refresh"), key: "⌘R", action: () => void reloadAll() },
+    { label: t("refresh"), key: keys("⌘R"), action: () => void reloadAll() },
     { label: t("openTerminal"), action: shellAction("open_in_terminal", pane.path) },
     { label: t("revealFinder"), action: shellAction("reveal_in_finder", pane.path) },
     { label: t("copyPath"), action: () => copyPaths([pane.path]) },
@@ -1752,7 +1795,7 @@ async function init(): Promise<void> {
     const node = makeNode(p.name, p.path, p.kind, 0);
     // Volumes keep their own name; the other places send a key to translate.
     if (p.kind !== "volume") node.labelKey = `place.${p.name}` as Key;
-    if (p.kind === "drive" && firstDrive) {
+    if ((p.kind === "drive" || p.kind === "volume") && firstDrive) {
       node.gapBefore = true;
       firstDrive = false;
     }
