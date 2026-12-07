@@ -75,7 +75,11 @@ The app is written to `src-tauri/target/release/bundle/macos/Jimmy Commander.app
 ditto "src-tauri/target/release/bundle/macos/Jimmy Commander.app" "/Applications/Jimmy Commander.app"
 ```
 
-The build is not signed or notarized, so it is meant for the machine it was built on.
+The build is not signed or notarized, so the simplest way to run it on another Mac is to build it there. If you copy a built app to another Mac instead, macOS will block it until you remove the quarantine flag:
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/Jimmy Commander.app"
+```
 
 ## Tests
 
@@ -108,3 +112,7 @@ cargo test
 ## Credits
 
 File-type icons come from [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme) (MIT).
+
+## License
+
+[MIT](LICENSE)
