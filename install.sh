@@ -1,14 +1,14 @@
 #!/bin/sh
 # Installs the latest Jimmy Commander release on macOS or Linux:
 #
-#   curl -fsSL https://raw.githubusercontent.com/MedanoSoft/jimmy-commander/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/jimmyalcala/jimmy-commander/main/install.sh | sh
 #
 # macOS: copies the app to /Applications (Apple Silicon or Intel build, as needed).
 # Linux: installs the .deb or .rpm with the system's package manager, or puts the
 #        AppImage in ~/.local/bin when neither is available.
 set -eu
 
-REPO="MedanoSoft/jimmy-commander"
+REPO="jimmyalcala/jimmy-commander"
 APP="Jimmy Commander"
 
 say() { printf '%s\n' "$*"; }

@@ -11,13 +11,13 @@ Built with [Tauri 2](https://tauri.app): the file operations are written in Rust
 **macOS and Linux**, from a terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/MedanoSoft/jimmy-commander/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/jimmyalcala/jimmy-commander/main/install.sh | sh
 ```
 
 **Windows**, from PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/MedanoSoft/jimmy-commander/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/jimmyalcala/jimmy-commander/main/install.ps1 | iex
 ```
 
 What the command does:
@@ -34,7 +34,7 @@ Run the same command again to update to the latest version.
 
 ### Manual download
 
-Installers for each version are on the [Releases page](https://github.com/MedanoSoft/jimmy-commander/releases/latest):
+Installers for each version are on the [Releases page](https://github.com/jimmyalcala/jimmy-commander/releases/latest):
 
 | System | File |
 |---|---|
@@ -184,7 +184,7 @@ cargo test
 
 ## Contributing
 
-Issues and pull requests are welcome at [github.com/MedanoSoft/jimmy-commander](https://github.com/MedanoSoft/jimmy-commander). Please run `cargo test` in `src-tauri` and `pnpm build` before sending a change.
+Issues and pull requests are welcome at [github.com/jimmyalcala/jimmy-commander](https://github.com/jimmyalcala/jimmy-commander). Please run `cargo test` in `src-tauri` and `pnpm build` before sending a change.
 
 ## Credits
 
