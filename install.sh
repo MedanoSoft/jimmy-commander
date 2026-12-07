@@ -53,7 +53,9 @@ case "$(uname -s)" in
     [ -d "$mounted/$APP.app" ] || fail "the disk image does not contain $APP.app"
     dest="/Applications/$APP.app"
     # Close a running copy so it can be replaced.
-    osascript -e 'quit app id "com.medanosoft.jimmycommander"' >/dev/null 2>&1 || true
+    for id in com.jimmyalcala.jimmycommander com.medanosoft.jimmycommander; do
+      osascript -e "quit app id \"$id\"" >/dev/null 2>&1 || true
+    done
     say "Installing to $dest"
     rm -rf "$dest.new"
     ditto "$mounted/$APP.app" "$dest.new"

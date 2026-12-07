@@ -1,6 +1,6 @@
 [package]
 name = "jimmy-commander"
-version = "1.0.0"
+version = "1.0.1"
 description = "A Windows Explorer-style file manager with a dual-pane mode"
 license = "MIT"
 edition = "2021"
