@@ -70,6 +70,7 @@ The installers are not signed with a paid developer certificate, so a manual dow
 - **Drag and drop** between panes, onto folders, onto the tree, and from Finder or other file managers into the window.
 - **Preview pane**: images, video, audio, text and code, the contents of archives as a tree, and on macOS Quick Look thumbnails for PDF and Office documents.
 - **Archives**: extract from the context menu (here, or into a folder named after the archive), or drag individual items out of an archive's preview. Supports zip, tar (gz, bz2, xz, zst), 7z, rar, iso, cpio, and single `.gz` / `.bz2` files.
+- **Finder favorites**: on macOS the tree starts with the folders from the Favorites section of Finder's sidebar, in the same order (read when the app starts).
 - **Tree follows the list**: navigating in a pane expands the tree to that folder.
 - **Resizable panels**: drag the dividers; double-click one to reset it.
 - **Columns**: drag a header edge to resize a column, and right-click the header to show or hide Date modified, Type and Size. Single-pane and dual-pane mode each keep their own layout.

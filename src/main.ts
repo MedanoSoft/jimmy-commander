@@ -17,7 +17,7 @@ interface Entry {
 interface Place {
   name: string;
   path: string;
-  kind: "home" | "folder" | "drive" | "volume";
+  kind: "home" | "folder" | "favorite" | "drive" | "volume";
 }
 
 type SortKey = "name" | "modified" | "type" | "size";
@@ -1793,8 +1793,8 @@ async function init(): Promise<void> {
   let firstDrive = true;
   treeRoots = places.map((p) => {
     const node = makeNode(p.name, p.path, p.kind, 0);
-    // Volumes keep their own name; the other places send a key to translate.
-    if (p.kind !== "volume") node.labelKey = `place.${p.name}` as Key;
+    // Volumes and Finder favorites keep their own name; the other places send a key to translate.
+    if (p.kind !== "volume" && p.kind !== "favorite") node.labelKey = `place.${p.name}` as Key;
     if ((p.kind === "drive" || p.kind === "volume") && firstDrive) {
       node.gapBefore = true;
       firstDrive = false;

@@ -280,12 +280,100 @@ async fn list_subdirs(path: String, show_hidden: bool) -> Result<Vec<TreeDir>, S
     Ok(out)
 }
 
+/// Folders of the home folder offered as places; the first item is the key the interface translates.
+const USER_FOLDERS: [(&str, &str); 4] = [
+    ("desktop", "Desktop"),
+    ("documents", "Documents"),
+    ("downloads", "Downloads"),
+    ("pictures", "Pictures"),
+];
+
+/// The folders in the Favorites section of Finder's sidebar, in Finder's order.
+/// Empty when the list cannot be read (it is Finder's private file, so that is not an error).
+#[cfg(target_os = "macos")]
+fn finder_favorites() -> Vec<PathBuf> {
+    // Finder keeps each favorite as a bookmark inside a keyed archive; the system's
+    // own classes decode both. 768 = resolve without showing UI and without mounting.
+    const SCRIPT: &str = r#"
+ObjC.import('Foundation');
+function run(argv) {
+  var data = $.NSData.dataWithContentsOfFile(argv[0]);
+  if (data.isNil()) return '';
+  var items = $.NSKeyedUnarchiver.unarchiveObjectWithData(data).objectForKey('items');
+  var out = [];
+  for (var i = 0; i < items.count; i++) {
+    var bookmark = items.objectAtIndex(i).objectForKey('Bookmark');
+    if (bookmark.isNil()) continue;
+    var url = $.NSURL.URLByResolvingBookmarkDataOptionsRelativeToURLBookmarkDataIsStaleError(bookmark, 768, $(), null, null);
+    if (url.isNil() || !url.isFileURL) continue;
+    out.push(url.path.js);
+  }
+  return out.join('\n');
+}"#;
+    const PREFIX: &str = "com.apple.LSSharedFileList.FavoriteItems.sfl";
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    let lists = home.join("Library/Application Support/com.apple.sharedfilelist");
+    // The file's extension carries a format number (sfl2, sfl3, sfl4…): take the newest.
+    let Some(list) = fs::read_dir(&lists).ok().and_then(|items| {
+        items
+            .flatten()
+            .map(|item| item.path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(PREFIX))
+            })
+            .max()
+    }) else {
+        return Vec::new();
+    };
+    let Ok(mut child) = Command::new("/usr/bin/osascript")
+        .args(["-l", "JavaScript", "-e", SCRIPT])
+        .arg(&list)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    // Never hold up the window for this: give up after a few seconds.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Vec::new();
+            }
+        }
+    }
+    let mut text = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut text);
+    }
+    text.lines()
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && path.is_dir())
+        .collect()
+}
+
 /// Sidebar roots. For built-in places `name` is a key the interface translates;
-/// for volumes (`kind == "volume"`) it is the volume's own name.
+/// for volumes and Finder favorites (`kind` "volume" or "favorite") it is their own name.
 #[tauri::command]
 async fn places() -> Vec<Place> {
     let mut out = Vec::new();
     let mut add = |name: &str, path: &Path, kind: &'static str| {
+        // A folder is listed once, where it first appears.
+        let shown = show(path);
+        if out.iter().any(|place: &Place| place.path == shown) {
+            return;
+        }
         out.push(Place {
             name: name.into(),
             path: show(path),
@@ -295,12 +383,21 @@ async fn places() -> Vec<Place> {
     let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     if let Some(home) = std::env::var_os(home_var).map(PathBuf::from) {
         add("home", &home, "home");
-        for (key, folder) in [
-            ("desktop", "Desktop"),
-            ("documents", "Documents"),
-            ("downloads", "Downloads"),
-            ("pictures", "Pictures"),
-        ] {
+        // Finder's own favorites come first, in Finder's order.
+        #[cfg(target_os = "macos")]
+        for favorite in finder_favorites() {
+            let known = USER_FOLDERS
+                .iter()
+                .find(|(_, folder)| home.join(folder) == favorite);
+            if let Some((key, _)) = known {
+                add(key, &favorite, "folder");
+            } else if favorite == Path::new("/Applications") {
+                add("applications", &favorite, "folder");
+            } else if let Some(name) = favorite.file_name() {
+                add(&name.to_string_lossy(), &favorite, "favorite");
+            }
+        }
+        for (key, folder) in USER_FOLDERS {
             let p = home.join(folder);
             if p.is_dir() {
                 add(key, &p, "folder");
@@ -1051,6 +1148,21 @@ mod tests {
             .output()
             .unwrap();
         assert!(done.status.success(), "tar {args:?} failed");
+    }
+
+    #[test]
+    fn places_start_at_home_and_list_each_folder_once() {
+        let found = block_on(places());
+        assert_eq!(found[0].kind, "home");
+        let mut paths: Vec<_> = found.iter().map(|place| place.path.clone()).collect();
+        let total = paths.len();
+        paths.sort();
+        paths.dedup();
+        assert_eq!(paths.len(), total);
+        #[cfg(target_os = "macos")]
+        for favorite in finder_favorites() {
+            assert!(found.iter().any(|place| Path::new(&place.path) == favorite));
+        }
     }
 
     #[test]
