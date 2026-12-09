@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Jimmy Commander",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "identifier": "com.jimmyalcala.jimmycommander",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -60,6 +60,14 @@
           "bsdtar"
         ]
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUyNDVDOEM0QzgwMTdCMjUKUldRbGV3SEl4TWhGVXZ6UUxpTjFPNFUrNUVnNkJGY01yRXNjNmpMTDA3WkEvQnM3STRKanNkTUsK",
+      "endpoints": [
+        "https://github.com/jimmyalcala/jimmy-commander/releases/latest/download/latest.json"
+      ]
     }
   }
 }

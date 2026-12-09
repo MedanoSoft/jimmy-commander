@@ -67,9 +67,25 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Signs the files the app downloads when it updates itself.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
           tagName: v__VERSION__
           releaseName: Jimmy Commander v__VERSION__
           releaseDraft: true
           prerelease: false
-          args: --target ${{ matrix.target }}
+          # latest.json is written once, by the job below, after every system has built.
+          includeUpdaterJson: false
+          args: --target ${{ matrix.target }} --config src-tauri/tauri.release.conf.json
+
+  manifest:
+    name: Update manifest
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write latest.json from the signed installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh scripts/update-manifest.sh

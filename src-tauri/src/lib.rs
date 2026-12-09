@@ -1072,9 +1072,22 @@ async fn quicklook_thumbnail(path: String) -> Result<String, String> {
     }
 }
 
+/// Whether this copy can replace itself with a newer version. On Linux only the
+/// AppImage can; a .deb or .rpm install belongs to the package manager.
+#[tauri::command]
+fn can_self_update() -> bool {
+    if cfg!(target_os = "linux") {
+        std::env::var_os("APPIMAGE").is_some()
+    } else {
+        true
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             let _ = fs::remove_dir_all(preview_cache());
             #[cfg(not(target_os = "macos"))]
@@ -1128,7 +1141,8 @@ pub fn run() {
             extract_archive,
             extract_entries,
             list_archive,
-            quicklook_thumbnail
+            quicklook_thumbnail,
+            can_self_update
         ])
         .run(tauri::generate_context!())
         .expect("failed to start Jimmy Commander");

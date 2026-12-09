@@ -1,6 +1,6 @@
 [package]
 name = "jimmy-commander"
-version = "1.0.1"
+version = "1.1.0"
 description = "A Windows Explorer-style file manager with a dual-pane mode"
 license = "MIT"
 edition = "2021"
@@ -19,6 +19,8 @@ serde_json = "1"
 trash = "5"
 flate2 = "1"
 bzip2 = "0.6"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
 
 [profile.release]
 opt-level = "s"

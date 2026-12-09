@@ -30,7 +30,11 @@ What the command does:
 | Other Linux | Puts the AppImage in `~/.local/bin/jimmy-commander` |
 | Windows | Runs the installer silently; the app appears in the Start menu |
 
-Run the same command again to update to the latest version.
+### Updates
+
+From version 1.1.0 the app updates itself: it looks for a newer release when it starts and offers "Update and restart". You can also check from Settings → "Check for updates". Each update is verified against the project's signing key before it is installed.
+
+A `.deb` or `.rpm` install is not replaced by the app; it shows a download link instead, or run the install command again. Versions before 1.1.0 need the install command once more to get the updater.
 
 ### Manual download
 
@@ -148,6 +152,8 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
+The same run signs the update files and writes `latest.json`, which installed copies read to find the new version. Signing needs the repository secret `TAURI_SIGNING_PRIVATE_KEY`; its public half is in `src-tauri/tauri.conf.json`. Keep the private key safe: without it, installed copies cannot be updated.
+
 The version number comes from `src-tauri/tauri.conf.json`; keep `package.json` and `src-tauri/Cargo.toml` in step with it. Review the draft on GitHub and publish it; the install commands above always fetch the latest published release.
 
 ## Tests
@@ -172,6 +178,8 @@ cargo test
 | `src-tauri/icons/` | App icon; `source.png` is the artwork the sizes are generated from |
 | `.github/workflows/release.yml` | Builds the installers for every system |
 | `install.sh`, `install.ps1` | The one-command installers |
+| `scripts/update-manifest.sh` | Writes `latest.json` for the self-updater |
+| `src-tauri/tauri.release.conf.json` | Extra settings used only for release builds |
 
 ## Known limits
 

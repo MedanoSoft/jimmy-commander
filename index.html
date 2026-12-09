@@ -60,6 +60,11 @@
       <footer id="status"></footer>
       <div id="menu" hidden></div>
       <div id="toast" hidden></div>
+      <div id="update" hidden>
+        <span id="update-text"></span>
+        <button id="update-install"></button>
+        <button id="update-later" data-i18n="later"></button>
+      </div>
 
       <div id="settings" hidden>
         <div class="dialog">
@@ -79,6 +84,11 @@
               <option value="ubuntu">Ubuntu</option>
             </select>
           </label>
+          <div class="field">
+            <span id="version-label"></span>
+            <button id="check-updates" data-i18n="checkUpdates"></button>
+          </div>
+          <div id="update-status" class="field-note"></div>
           <div class="dialog-actions">
             <button id="settings-close" data-i18n="close"></button>
           </div>

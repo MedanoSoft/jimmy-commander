@@ -119,6 +119,19 @@ const en = {
   language: "Language",
   appearance: "Appearance",
   close: "Close",
+  version: "Version {v}",
+  checkUpdates: "Check for updates",
+  checkingUpdates: "Checking…",
+  upToDate: "You have the latest version.",
+  updateCheckFailed: "Could not check for updates.",
+  updateAvailable: "Version {v} is available.",
+  updateNow: "Update and restart",
+  updateDownload: "Download",
+  later: "Later",
+  updateDownloading: "Downloading the update… {p}%",
+  updateInstalling: "Installing the update…",
+  updateRestarting: "Restarting…",
+  updateFailed: "The update could not be installed.",
 };
 
 export type Key = keyof typeof en;
@@ -231,6 +244,19 @@ const es: Record<Key, string> = {
   language: "Idioma",
   appearance: "Apariencia",
   close: "Cerrar",
+  version: "Versión {v}",
+  checkUpdates: "Buscar actualizaciones",
+  checkingUpdates: "Buscando…",
+  upToDate: "Tienes la última versión.",
+  updateCheckFailed: "No se pudo buscar actualizaciones.",
+  updateAvailable: "La versión {v} está disponible.",
+  updateNow: "Actualizar y reiniciar",
+  updateDownload: "Descargar",
+  later: "Más tarde",
+  updateDownloading: "Descargando la actualización… {p}%",
+  updateInstalling: "Instalando la actualización…",
+  updateRestarting: "Reiniciando…",
+  updateFailed: "No se pudo instalar la actualización.",
 };
 
 const tables: Record<Lang, Record<Key, string>> = { en, es };

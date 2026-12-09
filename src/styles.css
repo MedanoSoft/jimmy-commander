@@ -752,7 +752,9 @@ body.resizing #preview {
   margin-top: 18px;
 }
 
-.dialog-actions button {
+.dialog-actions button,
+.field button,
+#update button {
   height: 28px;
   padding: 0 16px;
   border: 1px solid var(--border);
@@ -762,7 +764,9 @@ body.resizing #preview {
   font: inherit;
 }
 
-.dialog-actions button:hover {
+.dialog-actions button:hover,
+.field button:hover,
+#update button:hover {
   background: var(--hover);
 }
 
@@ -936,4 +940,42 @@ html[data-theme="ubuntu"] {
 
 .col-resize:hover {
   background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+
+/* ---------- updates ---------- */
+
+.field-note {
+  min-height: 1.3em;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: right;
+}
+
+/* Notice that a newer version is available; stays until answered. */
+#update {
+  position: fixed;
+  right: 14px;
+  bottom: 38px;
+  z-index: 29;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 70%;
+  padding: 8px 10px 8px 14px;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  box-shadow: var(--shadow);
+}
+
+#update button {
+  flex: none;
+  padding: 0 12px;
+}
+
+#update #update-install {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
 }

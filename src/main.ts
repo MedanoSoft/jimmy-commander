@@ -1,5 +1,8 @@
+import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import { fileIconUrl, onAppearanceChange } from "./icons";
 import { count, getLang, setLang, t, type Key, type Lang } from "./i18n";
 import { isMac, isWin, keys } from "./platform";
@@ -1426,6 +1429,7 @@ function applyLanguage(): void {
   document.querySelectorAll<HTMLInputElement>("[data-i18n-placeholder]").forEach((el) => {
     el.placeholder = t(el.dataset.i18nPlaceholder as Key);
   });
+  renderUpdate();
 }
 
 function changeLanguage(lang: Lang): void {
@@ -1447,6 +1451,91 @@ function applyTheme(value: string | undefined): void {
   document.documentElement.dataset.theme = theme;
 }
 
+// ---------- updates ----------
+
+const RELEASES_URL = "https://github.com/jimmyalcala/jimmy-commander/releases/latest";
+const updateEl = $("#update");
+const updateText = $("#update-text");
+const updateInstall = $<HTMLButtonElement>("#update-install");
+const updateLater = $<HTMLButtonElement>("#update-later");
+const updateStatus = $("#update-status");
+const versionLabel = $("#version-label");
+
+let appVersion = "";
+/** False when the system's package manager owns this copy (a .deb or .rpm install). */
+let canSelfUpdate = true;
+let pendingUpdate: Update | null = null;
+/** What the settings dialog says about the last check; a key so it follows the language. */
+let checkResult: Key | null = null;
+/** While an update installs: the step shown, and how much has been downloaded. */
+let updateStep: { key: Key; percent: number } | null = null;
+
+function renderUpdate(): void {
+  versionLabel.textContent = t("version", { v: appVersion });
+  updateStatus.textContent = checkResult ? t(checkResult, { v: pendingUpdate?.version ?? "" }) : "";
+  updateEl.hidden = !pendingUpdate;
+  if (!pendingUpdate) return;
+  updateText.textContent = updateStep
+    ? t(updateStep.key, { p: updateStep.percent })
+    : t("updateAvailable", { v: pendingUpdate.version });
+  updateInstall.textContent = t(canSelfUpdate ? "updateNow" : "updateDownload");
+  updateInstall.hidden = updateLater.hidden = updateStep !== null && updateStep.key !== "updateFailed";
+}
+
+/** Looks for a newer release. A check made at startup stays quiet unless it finds one. */
+async function checkForUpdates(manual: boolean): Promise<void> {
+  if (updateStep && updateStep.key !== "updateFailed") return;
+  if (manual) {
+    checkResult = "checkingUpdates";
+    renderUpdate();
+  }
+  try {
+    pendingUpdate = await check();
+    updateStep = null;
+    if (manual) checkResult = pendingUpdate ? "updateAvailable" : "upToDate";
+  } catch {
+    if (manual) checkResult = "updateCheckFailed";
+  }
+  renderUpdate();
+}
+
+async function installUpdate(): Promise<void> {
+  const update = pendingUpdate;
+  if (!update) return;
+  if (!canSelfUpdate) {
+    void invoke("open_path", { path: RELEASES_URL }).catch(fail);
+    return;
+  }
+  updateStep = { key: "updateDownloading", percent: 0 };
+  renderUpdate();
+  try {
+    let total = 0;
+    let received = 0;
+    await update.downloadAndInstall((ev) => {
+      if (ev.event === "Started") total = ev.data.contentLength ?? 0;
+      else if (ev.event === "Progress") {
+        received += ev.data.chunkLength;
+        updateStep = { key: "updateDownloading", percent: total ? Math.round((received / total) * 100) : 0 };
+      } else updateStep = { key: "updateInstalling", percent: 100 };
+      renderUpdate();
+    });
+    updateStep = { key: "updateRestarting", percent: 100 };
+    renderUpdate();
+    await relaunch();
+  } catch (err) {
+    updateStep = { key: "updateFailed", percent: 0 };
+    renderUpdate();
+    fail(err);
+  }
+}
+
+updateInstall.addEventListener("click", () => void installUpdate());
+updateLater.addEventListener("click", () => {
+  pendingUpdate = null;
+  renderUpdate();
+});
+$("#check-updates").addEventListener("click", () => void checkForUpdates(true));
+
 function openSettings(): void {
   hideMenu();
   langSelect.value = getLang();
@@ -1457,6 +1546,7 @@ function openSettings(): void {
 
 function closeSettings(): void {
   settingsEl.hidden = true;
+  checkResult = null;
   panes[active].rowsEl.focus();
 }
 
@@ -1856,6 +1946,12 @@ async function init(): Promise<void> {
   renderTree();
   updateChrome();
   panes[0].rowsEl.focus();
+
+  appVersion = await getVersion().catch(() => "");
+  canSelfUpdate = await invoke<boolean>("can_self_update").catch(() => true);
+  renderUpdate();
+  // Look for a newer version once the window has settled.
+  window.setTimeout(() => void checkForUpdates(false), 3000);
 }
 
 void init().catch(fail);
