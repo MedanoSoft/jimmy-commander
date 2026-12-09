@@ -289,78 +289,92 @@ const USER_FOLDERS: [(&str, &str); 4] = [
 ];
 
 /// The folders in the Favorites section of Finder's sidebar, in Finder's order.
-/// Empty when the list cannot be read (it is Finder's private file, so that is not an error).
+/// Empty when the system does not hand the list over.
 #[cfg(target_os = "macos")]
 fn finder_favorites() -> Vec<PathBuf> {
-    // Finder keeps each favorite as a bookmark inside a keyed archive; the system's
-    // own classes decode both. 768 = resolve without showing UI and without mounting.
-    const SCRIPT: &str = r#"
-ObjC.import('Foundation');
-function run(argv) {
-  var data = $.NSData.dataWithContentsOfFile(argv[0]);
-  if (data.isNil()) return '';
-  var items = $.NSKeyedUnarchiver.unarchiveObjectWithData(data).objectForKey('items');
-  var out = [];
-  for (var i = 0; i < items.count; i++) {
-    var bookmark = items.objectAtIndex(i).objectForKey('Bookmark');
-    if (bookmark.isNil()) continue;
-    var url = $.NSURL.URLByResolvingBookmarkDataOptionsRelativeToURLBookmarkDataIsStaleError(bookmark, 768, $(), null, null);
-    if (url.isNil() || !url.isFileURL) continue;
-    out.push(url.path.js);
-  }
-  return out.join('\n');
-}"#;
-    const PREFIX: &str = "com.apple.LSSharedFileList.FavoriteItems.sfl";
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return Vec::new();
-    };
-    let lists = home.join("Library/Application Support/com.apple.sharedfilelist");
-    // The file's extension carries a format number (sfl2, sfl3, sfl4…): take the newest.
-    let Some(list) = fs::read_dir(&lists).ok().and_then(|items| {
-        items
-            .flatten()
-            .map(|item| item.path())
-            .filter(|path| {
-                path.file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(PREFIX))
-            })
-            .max()
-    }) else {
-        return Vec::new();
-    };
-    let Ok(mut child) = Command::new("/usr/bin/osascript")
-        .args(["-l", "JavaScript", "-e", SCRIPT])
-        .arg(&list)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return Vec::new();
-    };
-    // Never hold up the window for this: give up after a few seconds.
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Vec::new();
-            }
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt;
+
+    // The sidebar list is asked from the system service that owns it. Reading
+    // Finder's file directly is not possible: macOS keeps it private unless the
+    // app has Full Disk Access.
+    #[link(name = "CoreServices", kind = "framework")]
+    extern "C" {
+        static kLSSharedFileListFavoriteItems: *const c_void;
+        fn LSSharedFileListCreate(
+            allocator: *const c_void,
+            list_type: *const c_void,
+            options: *const c_void,
+        ) -> *const c_void;
+        fn LSSharedFileListCopySnapshot(list: *const c_void, seed: *mut u32) -> *const c_void;
+        fn LSSharedFileListItemCopyResolvedURL(
+            item: *const c_void,
+            flags: u32,
+            error: *mut *const c_void,
+        ) -> *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, index: isize) -> *const c_void;
+        fn CFURLGetFileSystemRepresentation(
+            url: *const c_void,
+            resolve_against_base: u8,
+            buffer: *mut u8,
+            capacity: isize,
+        ) -> u8;
+        fn CFRelease(object: *const c_void);
+    }
+    // Resolve without asking the user anything and without mounting volumes.
+    const NO_INTERACTION_NO_MOUNT: u32 = 1 | 2;
+
+    let mut found = Vec::new();
+    // SAFETY: plain CoreFoundation calls; every object obtained from a Create or
+    // Copy function is checked for null and released once, and the array's items
+    // are only borrowed while the array is alive.
+    unsafe {
+        let list = LSSharedFileListCreate(
+            std::ptr::null(),
+            kLSSharedFileListFavoriteItems,
+            std::ptr::null(),
+        );
+        if list.is_null() {
+            return found;
         }
+        let mut seed = 0u32;
+        let items = LSSharedFileListCopySnapshot(list, &mut seed);
+        if !items.is_null() {
+            for index in 0..CFArrayGetCount(items) {
+                let item = CFArrayGetValueAtIndex(items, index);
+                let url = LSSharedFileListItemCopyResolvedURL(
+                    item,
+                    NO_INTERACTION_NO_MOUNT,
+                    std::ptr::null_mut(),
+                );
+                if url.is_null() {
+                    continue; // AirDrop, Recents, or a folder that is gone
+                }
+                let mut buffer = [0u8; 4096];
+                let ok = CFURLGetFileSystemRepresentation(
+                    url,
+                    1,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as isize,
+                );
+                CFRelease(url);
+                if ok != 0 {
+                    let len = buffer.iter().position(|&b| b == 0).unwrap_or(0);
+                    let path = PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..len]));
+                    if path.is_absolute() && path.is_dir() {
+                        found.push(path);
+                    }
+                }
+            }
+            CFRelease(items);
+        }
+        CFRelease(list);
     }
-    let mut text = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut text);
-    }
-    text.lines()
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_dir())
-        .collect()
+    found
 }
 
 /// Sidebar roots. For built-in places `name` is a key the interface translates;
